@@ -40,7 +40,7 @@ const menuItems = [
 ];
 
 export default function MenuItemCardDemo() {
-  const handleAddItem = (itemName: string) => {
+  const handleAddItem = (itemName) => {
     // In a real app, you'd add this to a cart state
     console.log(`Added ${itemName} to cart!`);
   };

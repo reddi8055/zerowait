@@ -3,19 +3,7 @@ import { motion } from "framer-motion";
 import { cn, cleanImageUrl } from "@/lib/utils"; // Your utility for classname merging
 import { Clock } from "lucide-react";
 
-// --- PROPS INTERFACE ---
-interface MenuItemCardProps extends React.HTMLAttributes<HTMLDivElement> {
-  imageUrl: string;
-  isVegetarian: boolean;
-  name: string;
-  price: number;
-  originalPrice: number;
-  quantity: string;
-  prepTimeInMinutes: number;
-  onAdd: () => void;
-}
-
-const MenuItemCard = React.forwardRef<HTMLDivElement, MenuItemCardProps>(
+const MenuItemCard = React.forwardRef(
   (
     {
       className,
