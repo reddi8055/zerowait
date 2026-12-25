@@ -1,0 +1,377 @@
+/* 
+  Home.css — ZeroWait Landing Page
+*/
+
+/* ── Google Fonts ── */
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,700;0,800;0,900;1,700;1,800;1,900&family=DM+Sans:wght@400;500;600;700&display=swap');
+
+/* ── VIDEO HERO ── */
+.video-hero {
+  position: relative;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background: #000;
+}
+.video-bg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.video-overlay {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.50);
+  z-index: 1;
+}
+.video-content {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+.video-title {
+  font-family: 'Playfair Display', serif;
+  font-size: clamp(5rem, 12vw, 9rem);
+  font-weight: 900;
+  color: white;
+  letter-spacing: -4px;
+  font-style: italic;
+  text-shadow: 0 4px 40px rgba(0,0,0,0.4);
+  margin: 0 0 8px 0;
+  line-height: 1;
+}
+.scroll-down-btn {
+  position: absolute;
+  bottom: 36px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: rgba(255,255,255,0.85);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  transition: color 0.2s ease;
+  padding: 0;
+}
+.scroll-down-btn:hover {
+  color: #fff;
+}
+.scroll-down-text {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 1.8px;
+  text-transform: uppercase;
+  color: inherit;
+}
+.bounce-icon {
+  animation: bounceY 1.8s ease-in-out infinite;
+}
+@keyframes bounceY {
+  0%, 100% { transform: translateY(0); }
+  50%       { transform: translateY(10px); }
+}
+
+/* ── Page wrapper ── */
+.landing-page {
+  min-height: 100vh;
+  background-color: #FEF6EF;
+  background-image:
+    radial-gradient(ellipse 80% 60% at 5% 50%, rgba(249,115,22,0.04) 0%, transparent 70%),
+    radial-gradient(ellipse 60% 60% at 90% 20%, rgba(249,115,22,0.05) 0%, transparent 70%);
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+/* ── Orange dotted doodle outlines in BG ── */
+.bg-doodles {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+}
+
+/* ── Orange curved SVG wave lines ── */
+.bg-waves {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+}
+
+/* ── Hero split layout ── */
+.hero-section {
+  position: relative;
+  z-index: 10;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 80px;
+  padding: 80px 100px;
+  max-width: 1280px;
+  width: 100%;
+  margin: 0 auto;
+  box-sizing: border-box;
+}
+
+@media (max-width: 1024px) {
+  .hero-section {
+    flex-direction: column;
+    padding: 40px 24px;
+    gap: 40px;
+  }
+}
+
+/* ── LEFT ── */
+.hero-left {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: white;
+  border: 1px solid rgba(0,0,0,0.08);
+  border-radius: 100px;
+  padding: 6px 14px;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #555;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  margin-bottom: 32px;
+  box-shadow: 0 2px 8px rgba(0,0,0,0.04);
+  opacity: 0;
+  animation: fadeUp 0.6s ease 0.1s forwards;
+}
+.badge .bdot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #F97316;
+  animation: pulse 2s infinite;
+}
+
+.hero-title {
+  font-family: 'Playfair Display', serif;
+  font-size: 5.8rem;
+  font-weight: 900;
+  line-height: 1.0;
+  color: #1a1a1a;
+  margin: 0 0 28px 0;
+  letter-spacing: -2px;
+  opacity: 0;
+  animation: fadeUp 0.7s ease 0.2s forwards;
+}
+.hero-title .orange {
+  color: #F97316;
+  display: block;
+}
+.hero-title .italic {
+  font-style: italic;
+}
+
+.hero-desc {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 1.05rem;
+  line-height: 1.65;
+  color: #666;
+  margin: 0 0 40px 0;
+  max-width: 380px;
+  opacity: 0;
+  animation: fadeUp 0.7s ease 0.35s forwards;
+}
+
+/* ── Live orders badge ── */
+.orders-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  background: white;
+  border: 1px solid rgba(0,0,0,0.08);
+  border-radius: 100px;
+  padding: 10px 20px;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 0.88rem;
+  color: #444;
+  margin-bottom: 48px;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.05);
+  opacity: 0;
+  animation: fadeUp 0.7s ease 0.5s forwards;
+}
+.orders-badge strong {
+  color: #F97316;
+  font-weight: 700;
+}
+.orders-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #F97316;
+  flex-shrink: 0;
+  animation: pulse 2s infinite;
+}
+
+/* ── Inline stats ── */
+.inline-stats {
+  display: flex;
+  align-items: flex-start;
+  gap: 48px;
+  opacity: 0;
+  animation: fadeUp 0.7s ease 0.65s forwards;
+}
+.inline-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.inline-stat-value {
+  font-family: 'Playfair Display', serif;
+  font-size: 2.2rem;
+  font-weight: 900;
+  color: #1a1a1a;
+  line-height: 1.1;
+  letter-spacing: -1px;
+}
+.inline-stat-label {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #999;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  line-height: 1.4;
+}
+
+/* ── RIGHT — Login Card ── */
+.hero-right {
+  width: 420px;
+  flex-shrink: 0;
+  display: flex;
+  justify-content: center;
+}
+
+.login-card {
+  width: 100%;
+  background: white;
+  border-radius: 20px;
+  padding: 44px 40px;
+  box-shadow: 0 20px 50px -10px rgba(0,0,0,0.08), 0 0 0 1px rgba(0,0,0,0.04);
+  opacity: 0;
+  animation: scaleIn 0.9s cubic-bezier(0.16,1,0.3,1) 0.3s forwards;
+}
+
+.card-signin-label {
+  font-family: 'DM Sans', sans-serif;
+  font-size: 0.62rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1.5px;
+  color: #bbb;
+  margin-bottom: 8px;
+  display: block;
+}
+.card-title {
+  font-family: 'Playfair Display', serif;
+  font-size: 2.1rem;
+  font-weight: 800;
+  color: #1a1a1a;
+  margin: 0 0 32px 0;
+  letter-spacing: -0.5px;
+}
+
+.field-label {
+  display: block;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 0.62rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 1px;
+  color: #aaa;
+  margin-bottom: 8px;
+}
+.field-input {
+  width: 100%;
+  padding: 14px 16px;
+  background: #F0F3FB;
+  border: 1.5px solid transparent;
+  border-radius: 10px;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 0.95rem;
+  color: #333;
+  transition: all 0.2s ease;
+  box-sizing: border-box;
+}
+.field-input:focus {
+  outline: none;
+  border-color: #F97316;
+  background: white;
+  box-shadow: 0 0 0 4px rgba(249,115,22,0.08);
+}
+
+.sign-in-btn {
+  width: 100%;
+  background: #F97316;
+  color: white;
+  border: none;
+  border-radius: 10px;
+  padding: 16px;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 1rem;
+  font-weight: 600;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: all 0.3s ease;
+  box-shadow: 0 8px 20px rgba(249,115,22,0.28);
+  margin-bottom: 4px;
+}
+.sign-in-btn:hover { background: #ea6c00; box-shadow: 0 12px 28px rgba(249,115,22,0.38); transform: translateY(-1px); }
+
+.no-account {
+  text-align: center;
+  font-family: 'DM Sans', sans-serif;
+  font-size: 0.87rem;
+  color: #888;
+  margin-top: 20px;
+}
+.no-account a { color: #F97316; font-weight: 700; text-decoration: none; }
+.no-account a:hover { text-decoration: underline; }
+
+/* ── Animations ── */
+@keyframes pulse {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.5); opacity: 0.5; }
+}
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(24px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+@keyframes scaleIn {
+  from { opacity: 0; transform: scale(0.96) translateY(20px); }
+  to   { opacity: 1; transform: scale(1) translateY(0); }
+}

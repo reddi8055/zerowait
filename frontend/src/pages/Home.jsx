@@ -2,6 +2,8 @@ import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ChefHat, Utensils, Clock, MapPin, Sparkles, ArrowRight } from 'lucide-react';
 import { TypewriterEffectSmooth } from '@/components/ui/typewriter-effect';
+import { API } from '@/lib/api';
+import { COUNTRY_CODES, normalizeAndValidatePhone } from '@/lib/phone';
 export default function Home() {
   const navigate = useNavigate();
   
@@ -10,6 +12,8 @@ export default function Home() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
+  const [countryCode, setCountryCode] = useState('+91');
+  const [phone, setPhone] = useState('');
   
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -17,7 +21,7 @@ export default function Home() {
 
   // If user is already logged in, show them a welcome back screen instead of redirecting
   useEffect(() => {
-    fetch('http://localhost:5000/api/auth/me', { credentials: "include" })
+    fetch(`${API}/api/auth/me`, { credentials: "include" })
       .then(res => res.json())
       .then(data => {
         if (data.user) {
@@ -37,13 +41,40 @@ export default function Home() {
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
+
+    let payload;
+    if (isLogin) {
+      payload = { email: email.trim(), password };
+    } else {
+      if (!name.trim()) {
+        setError('Full name is required.');
+        return;
+      }
+      if (password.length < 6) {
+        setError('Password must be at least 6 characters.');
+        return;
+      }
+      const phoneCheck = normalizeAndValidatePhone(phone, countryCode);
+      if (!phoneCheck.valid) {
+        setError(phoneCheck.error);
+        return;
+      }
+      payload = {
+        name: name.trim(),
+        email: email.trim().toLowerCase(),
+        password,
+        phone: phoneCheck.normalized,
+        countryCode,
+        role: 'user',
+      };
+    }
+
     setLoading(true);
 
     try {
       const endpoint = isLogin ? '/api/auth/login' : '/api/auth/register';
-      const payload = isLogin ? { email, password } : { name, email, password, role: 'user' };
 
-      const response = await fetch(`http://localhost:5000${endpoint}`, { 
+      const response = await fetch(`${API}${endpoint}`, { 
         credentials: "include", 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -250,17 +281,50 @@ export default function Home() {
                   />
                 </div>
                 
-                <div className="space-y-1">
-                  <label className="text-xs font-bold text-gray-400 uppercase tracking-wider ml-1">Password</label>
-                  <input 
-                    type="password" 
-                    required
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    className="w-full px-5 py-4 rounded-2xl bg-white/50 border border-gray-200 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all" 
-                    placeholder="••••••••" 
-                  />
-                </div>
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-gray-400 uppercase tracking-wider ml-1">Password</label>
+                    <input 
+                      type="password" 
+                      required
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      className="w-full px-5 py-4 rounded-2xl bg-white/50 border border-gray-200 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all" 
+                      placeholder="••••••••" 
+                    />
+                  </div>
+
+                {!isLogin && (
+                  <div className="space-y-1">
+                    <label className="text-xs font-bold text-gray-400 uppercase tracking-wider ml-1">
+                      WhatsApp / Phone Number *
+                    </label>
+                    <div className="flex gap-2">
+                      <select
+                        aria-label="Country code"
+                        value={countryCode}
+                        onChange={(e) => setCountryCode(e.target.value)}
+                        className="px-3 py-4 rounded-2xl bg-white/50 border border-gray-200 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary/50 text-sm font-semibold"
+                      >
+                        {COUNTRY_CODES.map((c) => (
+                          <option key={c.code} value={c.code}>{c.code}</option>
+                        ))}
+                      </select>
+                      <input
+                        type="tel"
+                        required
+                        value={phone}
+                        onChange={(e) => setPhone(e.target.value)}
+                        className="flex-1 px-5 py-4 rounded-2xl bg-white/50 border border-gray-200 focus:bg-white focus:outline-none focus:ring-2 focus:ring-primary/50 transition-all"
+                        placeholder="9876543210"
+                        maxLength={18}
+                      />
+                    </div>
+                    <p className="text-[11px] text-gray-400 ml-1">
+                      Used to send your ZeroWait booking confirmation via WhatsApp
+                    </p>
+                  </div>
+                )}
+
 
                 <button 
                   type="submit" 
@@ -278,6 +342,7 @@ export default function Home() {
                   onClick={() => {
                     setIsLogin(!isLogin);
                     setError('');
+                    setPhone('');
                   }} 
                   className="text-gray-500 font-medium hover:text-gray-800 transition-colors"
                 >
