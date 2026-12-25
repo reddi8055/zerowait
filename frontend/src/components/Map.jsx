@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react';
 import { MapPin, Search, ZoomIn, ZoomOut, Crosshair, ChefHat, Clock } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import { API } from '@/lib/api';
 
 export default function InteractiveMap() {
   const [scale, setScale] = useState(1);
@@ -17,7 +18,7 @@ export default function InteractiveMap() {
 
   useEffect(() => {
     // Fetch real restaurants from the database when the map loads
-    fetch('http://localhost:5000/api/restaurants', { credentials: 'include' })
+    fetch(`${API}/api/restaurants`, { credentials: 'include' })
       .then(res => res.json())
       .then(data => {
         if(Array.isArray(data)) setRestaurants(data);

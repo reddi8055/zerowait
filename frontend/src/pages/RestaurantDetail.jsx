@@ -1,11 +1,20 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import {
   Clock, MapPin, CheckCircle, Store, Plus, Minus,
   ShoppingCart, Mail, Phone, User, Calendar, Hash,
-  TimerIcon, Utensils
+  TimerIcon, Utensils, QrCode, Download, UserCheck, UserPlus
 } from 'lucide-react';
-import { useParams } from 'react-router-dom';
+import { useParams, Link } from 'react-router-dom';
 import { MenuItemCard } from '@/components/ui/menu-item-card';
+import { API } from '@/lib/api';
+import { COUNTRY_CODES, normalizeAndValidatePhone } from '@/lib/phone';
+import {
+  DEFAULT_RESTAURANT_COVER,
+  getDefaultFoodImage,
+  getMenuItemImageUrl,
+  getRestaurantCoverUrl,
+  getRestaurantLogoUrl,
+} from '@/lib/utils';
 
 // ─── Defined OUTSIDE component so React doesn't remount on every render ───
 const InputField = ({ id, label, icon: Icon, type = 'text', value, onChange, placeholder, error: err, ...rest }) => (
@@ -34,27 +43,10 @@ const InputField = ({ id, label, icon: Icon, type = 'text', value, onChange, pla
   </div>
 );
 
-const getDefaultFoodImage = (category) => {
-  const defaults = {
-    starter: "https://images.unsplash.com/photo-1541532713592-79a0317b6b77?w=600&auto=format&fit=crop&q=80",
-    main:    "https://images.unsplash.com/photo-1546069901-ba9599a7e63c?w=600&auto=format&fit=crop&q=80",
-    dessert: "https://images.unsplash.com/photo-1551024601-bec78aea704b?w=600&auto=format&fit=crop&q=80",
-    drink:   "https://images.unsplash.com/photo-1513558161293-cdaf765ed2fd?w=600&auto=format&fit=crop&q=80",
-  };
-  return defaults[category] || defaults.main;
-};
-
-// Validation helpers
+// Validation helper
 const isValidEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
-// Accept 10-digit Indian number OR any E.164 format (e.g. +919876543210)
-const isValidPhone = (v) => {
-  const digits = v.replace(/\D/g, '');
-  return /^[6-9]\d{9}$/.test(digits) ||       // 10-digit Indian
-         /^91[6-9]\d{9}$/.test(digits) ||      // 91 + 10 digits
-         /^\+?[1-9]\d{9,14}$/.test(v.replace(/\s/g, '')); // general E.164
-};
 
-const API = 'http://localhost:5000';
+
 
 export default function RestaurantDetails() {
   const params = useParams();
@@ -68,35 +60,96 @@ export default function RestaurantDetails() {
   const [selectedSeats, setSelectedSeats] = useState([]);
   const [cart, setCart] = useState({});
 
-  // Contact info
+  // Self vs Guest booking mode
+  const [authUser, setAuthUser] = useState(null);
+  const [bookingFor, setBookingFor] = useState('self');
+  const [selfPhoneCountry, setSelfPhoneCountry] = useState('+91');
+  const [selfPhoneInput, setSelfPhoneInput] = useState('');
+  const [savingSelfPhone, setSavingSelfPhone] = useState(false);
+
+  // Guest contact info
   const [customerName,  setCustomerName]  = useState('');
   const [customerEmail, setCustomerEmail] = useState('');
+  const [customerCountryCode, setCustomerCountryCode] = useState('+91');
   const [customerPhone, setCustomerPhone] = useState('');
   const [bookingTime,   setBookingTime]   = useState('');
   const [numberOfPeople, setNumberOfPeople] = useState(1);
+  const [specialInstructions, setSpecialInstructions] = useState('');
 
   // UI state
   const [bookingLoading, setBookingLoading] = useState(false);
+  const [bookingError,   setBookingError]   = useState('');
   const [fieldErrors,    setFieldErrors]    = useState({});
+  const submittingRef = useRef(false);
 
   // Booking result state
-  const [bookingResult, setBookingResult] = useState(null); // { bookingId, waitingTimeStatus, totalPrice }
+  const [bookingResult, setBookingResult] = useState(null); // { bookingId, waitingTimeStatus, totalPrice, advanceAmount }
+
+  const refreshRestaurant = async (customTime = bookingTime) => {
+    try {
+      const qs = customTime ? `?bookingTime=${encodeURIComponent(new Date(customTime).toISOString())}` : '';
+      const res    = await fetch(`${API}/api/restaurants/${restaurantId}${qs}`, { credentials: 'include' });
+      const result = await res.json();
+      if (!res.ok) throw new Error(result.error);
+      setData(result);
+    } catch {
+      setError('Failed to load restaurant details. Are you sure it exists?');
+    }
+  };
 
   useEffect(() => {
-    const fetchData = async () => {
+    let active = true;
+    (async () => {
       try {
-        const res    = await fetch(`${API}/api/restaurants/${restaurantId}`, { credentials: 'include' });
-        const result = await res.json();
-        if (!res.ok) throw new Error(result.error);
+        const [restRes, meRes] = await Promise.all([
+          fetch(`${API}/api/restaurants/${restaurantId}`, { credentials: 'include' }),
+          fetch(`${API}/api/auth/me`, { credentials: 'include' }),
+        ]);
+        const result = await restRes.json();
+        const meData = meRes.ok ? await meRes.json() : { user: null };
+        if (!active) return;
+        if (!restRes.ok) throw new Error(result.error);
         setData(result);
+        setAuthUser(meData?.user || null);
       } catch {
-        setError('Failed to load restaurant details. Are you sure it exists?');
+        if (active) setError('Failed to load restaurant details. Are you sure it exists?');
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
-    };
-    fetchData();
+    })();
+    return () => { active = false; };
   }, [restaurantId]);
+
+  const handleSaveSelfPhone = async () => {
+    setBookingError('');
+    const check = normalizeAndValidatePhone(selfPhoneInput, selfPhoneCountry);
+    if (!check.valid) {
+      setBookingError(check.error);
+      return null;
+    }
+    setSavingSelfPhone(true);
+    try {
+      const res = await fetch(`${API}/api/auth/profile`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ phone: check.normalized, countryCode: selfPhoneCountry }),
+      });
+      const d = await res.json();
+      if (!res.ok) {
+        setBookingError(d.error || 'Could not update phone.');
+        return null;
+      }
+      setAuthUser(d.user);
+      setSelfPhoneInput('');
+      return d.user;
+    } catch {
+      setBookingError('Network error while saving phone number.');
+      return null;
+    } finally {
+      setSavingSelfPhone(false);
+    }
+  };
 
   const handleAddToCart    = (id) => setCart(p => ({ ...p, [id]: (p[id] || 0) + 1 }));
   const handleRemoveFromCart = (id) => setCart(p => {
@@ -124,71 +177,115 @@ export default function RestaurantDetails() {
 
   const validate = () => {
     const errs = {};
-    if (!customerName.trim())              errs.customerName  = 'Name is required.';
-    if (!customerEmail.trim())             errs.customerEmail = 'Email is required.';
-    else if (!isValidEmail(customerEmail)) errs.customerEmail = 'Enter a valid email address.';
-    if (!customerPhone.trim())             errs.customerPhone = 'WhatsApp number is required.';
-    else if (!isValidPhone(customerPhone)) errs.customerPhone = 'Enter a valid 10-digit mobile number (e.g. 9876543210).';
+    if (bookingFor === 'guest') {
+      if (!customerName.trim())              errs.customerName  = 'Guest name is required.';
+      if (!customerEmail.trim())             errs.customerEmail = 'Guest email is required.';
+      else if (!isValidEmail(customerEmail)) errs.customerEmail = 'Enter a valid guest email address.';
+      const phoneCheck = normalizeAndValidatePhone(customerPhone, customerCountryCode);
+      if (!phoneCheck.valid)                 errs.customerPhone = phoneCheck.error;
+    }
     if (!numberOfPeople || numberOfPeople < 1) errs.numberOfPeople = 'Number of people must be at least 1.';
     return errs;
   };
 
   const handleBookTable = async () => {
+    if (submittingRef.current || bookingLoading) return;
+    setBookingError('');
     if (selectedSeats.length === 0) {
-      alert('Please select at least one seat.');
+      setBookingError('Please select at least one seat.');
       return;
     }
     if (isCapacityExceeded) {
-      alert(`Not enough seats selected for ${numberOfPeople} people. Please select more tables.`);
+      setBookingError(`Not enough seats selected for ${numberOfPeople} people. Please select more tables.`);
       return;
+    }
+
+    if (bookingFor === 'self' && authUser && !authUser.phone) {
+      if (selfPhoneInput.trim()) {
+        const updated = await handleSaveSelfPhone();
+        if (!updated) return;
+      } else {
+        setBookingError('Please add and save your WhatsApp phone number first.');
+        return;
+      }
     }
 
     const errs = validate();
     setFieldErrors(errs);
     if (Object.keys(errs).length > 0) return;
 
+    submittingRef.current = true;
     setBookingLoading(true);
 
-    const cartItems = Object.keys(cart).map(itemId => {
-      const item = data.menuItems.find(m => m._id === itemId);
-      return { menuItemId: itemId, name: item.name, quantity: cart[itemId], priceAtBooking: item.price };
-    });
+    const cartItems = Object.keys(cart).map(itemId => ({
+      menuItemId: itemId,
+      quantity: cart[itemId],
+    }));
 
-    let totalPrice = 0;
-    cartItems.forEach(i => (totalPrice += i.priceAtBooking * i.quantity));
-    const advanceAmount = totalPrice * 0.20;
+    const payload = {
+      restaurantId,
+      tableIds:            [...new Set(selectedSeats.map(id => id.split('-')[0]))],
+      bookingFor,
+      city:                data?.restaurant?.city || '',
+      bookingTime:         bookingTime ? new Date(bookingTime).toISOString() : new Date().toISOString(),
+      specialInstructions: specialInstructions.trim().slice(0, 250),
+      numberOfPeople,
+      items:               cartItems,
+    };
+
+    if (bookingFor === 'guest') {
+      const phoneCheck = normalizeAndValidatePhone(customerPhone, customerCountryCode);
+      payload.recipient = {
+        name: customerName.trim(),
+        email: customerEmail.trim().toLowerCase(),
+        phone: phoneCheck.normalized,
+        countryCode: customerCountryCode,
+      };
+    }
 
     try {
       const res = await fetch(`${API}/api/bookings`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({
-          restaurantId,
-          tableIds:      [...new Set(selectedSeats.map(id => id.split('-')[0]))],
-          customerName:  customerName.trim(),
-          customerEmail: customerEmail.trim(),
-          customerPhone: customerPhone.trim(),
-          city:          data?.restaurant?.city || '',
-          bookingTime:   bookingTime ? new Date(bookingTime).toISOString() : new Date().toISOString(),
-          numberOfPeople,
-          items:         cartItems,
-          totalAmount:   totalPrice,
-          advanceAmount,
-        }),
+        body: JSON.stringify(payload),
       });
 
-      const responseData = await res.json();
-      if (!res.ok) throw new Error(responseData.error);
+      const text = await res.text();
+      let responseData = {};
+      try { responseData = JSON.parse(text); } catch { responseData = {}; }
 
+      if (!res.ok) {
+        if (res.status === 401) {
+          throw new Error('Please log in as a customer to confirm your booking.');
+        }
+        if (res.status === 409) {
+          setSelectedSeats([]);
+          await refreshRestaurant();
+          throw new Error(responseData.error || 'This table is no longer available. Please select another table.');
+        }
+        if (res.status >= 500) {
+          throw new Error('Server error while confirming booking. Please try again.');
+        }
+        throw new Error(responseData.error || 'Failed to confirm booking.');
+      }
+
+      const savedBooking = responseData.booking || {};
       setBookingResult({
-        bookingId:        responseData.bookingId,
+        bookingId:         responseData.bookingId,
         waitingTimeStatus: responseData.waitingTimeStatus,
-        totalPrice,
+        totalPrice:        savedBooking.totalAmount ?? 0,
+        advanceAmount:     savedBooking.advanceAmount ?? 0,
+        bookingFor:        savedBooking.bookingFor || bookingFor,
+        recipient:         savedBooking.recipient || { name: customerName },
+        tables:            savedBooking.tableIds || [],
+        qr:                responseData.qr || null,
+        notifications:     responseData.notifications || null,
       });
     } catch (err) {
-      alert(err.message || 'Failed to confirm booking.');
+      setBookingError(err.message || 'Network error while confirming booking. Please try again.');
     } finally {
+      submittingRef.current = false;
       setBookingLoading(false);
     }
   };
@@ -211,19 +308,48 @@ export default function RestaurantDetails() {
     <div className="min-h-screen bg-transparent flex flex-col pt-[104px]">
       <main className="flex-1 max-w-7xl mx-auto w-full p-6 pb-32">
 
-        {/* Restaurant Header */}
-        <div className="glass-card p-8 rounded-3xl mb-8 relative overflow-hidden">
-          <div className="absolute top-0 right-0 w-64 h-64 bg-primary opacity-5 rounded-full blur-3xl" />
-          <h1 className="text-4xl md:text-5xl font-black mb-2 relative z-10">{restaurant.name}</h1>
-          <p className="text-gray-500 flex items-center gap-2 mb-6 relative z-10">
-            <MapPin size={18} /> {restaurant.cuisineType} Cuisine • ⭐ {restaurant.rating}
-          </p>
-          <div className="flex flex-wrap gap-4 relative z-10">
-            <div className="bg-orange-50 text-primary px-4 py-2 rounded-xl font-bold flex items-center gap-2">
-              <Clock size={18} /> {restaurant.currentWaitTime} min wait
+        {/* Restaurant Header with Cover Photo & Logo */}
+        <div className="rounded-3xl mb-8 relative overflow-hidden shadow-lg border border-gray-200/70 min-h-[220px] flex items-end">
+          <img
+            src={getRestaurantCoverUrl(restaurant)}
+            alt={`${restaurant.name} cover`}
+            onError={(e) => {
+              if (!e.currentTarget.src.endsWith(DEFAULT_RESTAURANT_COVER)) {
+                e.currentTarget.src = DEFAULT_RESTAURANT_COVER;
+              }
+            }}
+            className="absolute inset-0 w-full h-full object-cover"
+            referrerPolicy="no-referrer"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/45 to-black/20" />
+          <div className="relative z-10 p-6 sm:p-8 w-full flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+            <div className="flex items-center gap-4">
+              {getRestaurantLogoUrl(restaurant) ? (
+                <img
+                  src={getRestaurantLogoUrl(restaurant)}
+                  alt={`${restaurant.name} logo`}
+                  className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl object-cover border-2 border-white shadow-lg bg-white shrink-0"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-white/90 text-primary border-2 border-white shadow-lg flex items-center justify-center shrink-0">
+                  <Store size={30} />
+                </div>
+              )}
+              <div>
+                <h1 className="text-3xl sm:text-5xl font-black text-white drop-shadow">{restaurant.name}</h1>
+                <p className="text-orange-100 flex items-center gap-2 mt-1 text-sm sm:text-base font-medium">
+                  <MapPin size={16} /> {restaurant.cuisineType} Cuisine • ⭐ {restaurant.rating || 5}
+                </p>
+              </div>
             </div>
-            <div className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 ${restaurant.isOpen ? 'bg-green-50 text-green-600' : 'bg-red-50 text-red-600'}`}>
-              <Store size={18} /> {restaurant.isOpen ? 'OPEN NOW' : 'CLOSED'}
+            <div className="flex flex-wrap gap-3">
+              <div className="bg-white/95 text-primary px-4 py-2 rounded-xl font-bold flex items-center gap-2 text-sm shadow">
+                <Clock size={17} /> {restaurant.currentWaitTime} min wait
+              </div>
+              <div className={`px-4 py-2 rounded-xl font-bold flex items-center gap-2 text-sm shadow ${restaurant.isOpen ? 'bg-green-500 text-white' : 'bg-red-500 text-white'}`}>
+                <Store size={17} /> {restaurant.isOpen ? 'OPEN NOW' : 'CLOSED'}
+              </div>
             </div>
           </div>
         </div>
@@ -237,12 +363,39 @@ export default function RestaurantDetails() {
               <p className="text-green-600 text-lg mt-2">
                 Your table at <strong>{restaurant.name}</strong> is all set.
               </p>
+              <p className="text-sm font-medium text-green-800 bg-white/80 border border-green-200 rounded-xl p-3 mt-3 max-w-md mx-auto">
+                Your restaurant will prepare your pre-ordered food according to your reservation schedule, helping reduce your waiting time.
+              </p>
               {(customerEmail || customerPhone) && (
                 <p className="text-green-500 text-sm mt-1">
-                  A confirmation {customerEmail && customerPhone ? 'email & SMS have' : customerEmail ? 'email has' : 'SMS has'} been sent to you.
+                  Confirmation sent to recipient.
                 </p>
               )}
             </div>
+
+            {/* Optional Booking Reference QR Code */}
+            {bookingResult.qr?.qrDataUrl && (
+              <div className="max-w-sm mx-auto bg-white rounded-2xl border border-orange-200 shadow-sm p-5 space-y-3">
+                <p className="text-xs font-black uppercase tracking-widest text-orange-700 flex items-center justify-center gap-1.5">
+                  <QrCode size={15} /> Optional Booking Reference Pass
+                </p>
+                <img
+                  src={bookingResult.qr.qrDataUrl}
+                  alt="ZeroWait Booking Reference"
+                  className="w-40 h-40 mx-auto rounded-xl border border-gray-200 p-2 bg-white"
+                />
+                <p className="text-xs text-gray-600 font-medium">
+                  Your food preparation starts automatically per schedule—no QR check-in required.
+                </p>
+                <a
+                  href={bookingResult.qr.qrDataUrl}
+                  download={`zerowait-reference-${bookingResult.bookingId}.png`}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-slate-900 text-white hover:bg-slate-800"
+                >
+                  <Download size={13} /> Download Reference
+                </a>
+              </div>
+            )}
 
             {/* Booking Card */}
             <div className="max-w-sm mx-auto bg-white rounded-2xl border border-green-200 shadow-md overflow-hidden text-left">
@@ -261,8 +414,16 @@ export default function RestaurantDetails() {
                 <div className="px-5 py-3 flex items-center gap-3">
                   <User size={16} className="text-gray-400 shrink-0" />
                   <div>
-                    <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">Customer</p>
-                    <p className="text-sm font-semibold text-gray-800">{customerName}</p>
+                    <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">
+                      Booking For: {bookingResult.bookingFor === 'guest' ? 'Someone Else' : 'Myself'}
+                    </p>
+                    <p className="text-sm font-semibold text-gray-800">{bookingResult.recipient?.name || customerName}</p>
+                    {bookingResult.recipient?.email && (
+                      <p className="text-xs text-gray-500">{bookingResult.recipient.email}</p>
+                    )}
+                    {bookingResult.recipient?.maskedPhone && (
+                      <p className="text-xs text-gray-500">{bookingResult.recipient.maskedPhone}</p>
+                    )}
                   </div>
                 </div>
                 <div className="px-5 py-3 flex items-center gap-3">
@@ -295,8 +456,10 @@ export default function RestaurantDetails() {
                 <div className="px-5 py-3 flex items-center gap-3">
                   <ShoppingCart size={16} className="text-gray-400 shrink-0" />
                   <div>
-                    <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">Total Paid</p>
-                    <p className="text-sm font-semibold text-gray-800">₹{bookingResult.totalPrice.toFixed(2)}</p>
+                    <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">Total (incl. 5% GST) / Advance</p>
+                    <p className="text-sm font-semibold text-gray-800">
+                      ₹{Number(bookingResult.totalPrice || 0).toFixed(2)} (Advance: ₹{Number(bookingResult.advanceAmount || 0).toFixed(2)})
+                    </p>
                   </div>
                 </div>
               </div>
@@ -429,7 +592,9 @@ export default function RestaurantDetails() {
                       return (
                         <div key={item._id} className="relative flex flex-col items-center">
                           <MenuItemCard
-                            imageUrl={item.imageUrl || getDefaultFoodImage(item.category)}
+                            imageUrl={getMenuItemImageUrl(item)}
+                            fallbackUrl={getDefaultFoodImage(item.category)}
+                            description={item.description || ''}
                             isVegetarian={item.isVegetarian !== undefined ? item.isVegetarian : true}
                             name={item.name}
                             price={item.price}
@@ -492,57 +657,176 @@ export default function RestaurantDetails() {
                             </div>
                           );
                         })}
-                        <div className="border-t border-dashed pt-3 mt-3">
-                          <div className="flex justify-between items-center text-lg font-black">
+                        <div className="border-t border-dashed pt-3 mt-3 space-y-1">
+                          <div className="flex justify-between items-center text-sm text-gray-600">
+                            <span>Subtotal</span>
+                            <span>₹{totalPrice.toFixed(2)}</span>
+                          </div>
+                          <div className="flex justify-between items-center text-sm text-gray-600">
+                            <span>GST (5%)</span>
+                            <span>₹{(totalPrice * 0.05).toFixed(2)}</span>
+                          </div>
+                          <div className="flex justify-between items-center text-lg font-black pt-1">
                             <span>Total</span>
-                            <span className="text-primary">₹{totalPrice.toFixed(2)}</span>
+                            <span className="text-primary">₹{(totalPrice * 1.05).toFixed(2)}</span>
                           </div>
                           <div className="flex justify-between items-center text-sm font-bold text-orange-600 mt-1 bg-orange-50 p-2 rounded-lg border border-orange-100">
-                            <span>Advance to Pay (20%)</span>
-                            <span>₹{(totalPrice * 0.20).toFixed(2)}</span>
+                            <span>Advance to Pay (30%)</span>
+                            <span>₹{(totalPrice * 1.05 * 0.30).toFixed(2)}</span>
                           </div>
                         </div>
                       </div>
                     )}
 
-                    {/* ── Contact Information ── */}
+                    {/* ── Who are you booking for? ── */}
                     <div className="space-y-3 mt-6 pt-4 border-t border-gray-100">
-                      <p className="text-xs font-black text-gray-400 uppercase tracking-widest mb-3 flex items-center gap-1">
-                        <User size={12} /> Contact Information
+                      <p className="text-xs font-black text-gray-400 uppercase tracking-widest flex items-center gap-1">
+                        <User size={12} /> Who are you booking for?
+                      </p>
+                      <p className="text-[11px] text-gray-500">
+                        We&apos;ll send the booking QR and confirmation to the selected email and WhatsApp number.
                       </p>
 
-                      <InputField
-                        id="customerName"
-                        label="Your Name"
-                        icon={User}
-                        value={customerName}
-                        onChange={e => setCustomerName(e.target.value)}
-                        placeholder="Enter your name"
-                        error={fieldErrors.customerName}
-                      />
+                      <div className="grid grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => { setBookingFor('self'); setFieldErrors({}); setBookingError(''); }}
+                          className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border text-xs font-bold ${
+                            bookingFor === 'self' ? 'border-primary bg-orange-50 text-primary' : 'border-gray-200 bg-white text-gray-600'
+                          }`}
+                        >
+                          <UserCheck size={14} /> Myself
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setBookingFor('guest'); setFieldErrors({}); setBookingError(''); }}
+                          className={`flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl border text-xs font-bold ${
+                            bookingFor === 'guest' ? 'border-primary bg-orange-50 text-primary' : 'border-gray-200 bg-white text-gray-600'
+                          }`}
+                        >
+                          <UserPlus size={14} /> Someone Else
+                        </button>
+                      </div>
 
-                      <InputField
-                        id="customerEmail"
-                        label="Email Address"
-                        icon={Mail}
-                        type="email"
-                        value={customerEmail}
-                        onChange={e => setCustomerEmail(e.target.value)}
-                        placeholder="Enter your email"
-                        error={fieldErrors.customerEmail}
-                      />
+                      {bookingFor === 'self' ? (
+                        !authUser ? (
+                          <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 text-xs text-gray-600 space-y-2">
+                            <p className="font-semibold">Log in to book for yourself with your registered details.</p>
+                            <Link to="/" className="inline-block bg-slate-900 text-white px-3 py-1.5 rounded-lg font-bold">
+                              Go to Login
+                            </Link>
+                          </div>
+                        ) : (
+                          <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 text-xs space-y-1.5">
+                            <p><strong>Name:</strong> {authUser.name}</p>
+                            <p><strong>Email:</strong> {authUser.email}</p>
+                            {authUser.phone ? (
+                              <p><strong>WhatsApp:</strong> {authUser.phone}</p>
+                            ) : (
+                              <div className="bg-orange-50 border border-orange-200 rounded-lg p-2 space-y-2 mt-1">
+                                <p className="font-semibold text-orange-800">Add a WhatsApp phone number to your profile:</p>
+                                <div className="flex gap-1.5">
+                                  <select
+                                    value={selfPhoneCountry}
+                                    onChange={(e) => setSelfPhoneCountry(e.target.value)}
+                                    className="px-2 py-1.5 rounded-lg border border-orange-200 bg-white text-xs font-semibold"
+                                  >
+                                    {COUNTRY_CODES.map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}
+                                  </select>
+                                  <input
+                                    type="tel"
+                                    value={selfPhoneInput}
+                                    onChange={(e) => setSelfPhoneInput(e.target.value)}
+                                    placeholder="9876543210"
+                                    className="flex-1 px-2.5 py-1.5 rounded-lg border border-orange-200 bg-white text-xs"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={savingSelfPhone}
+                                    onClick={handleSaveSelfPhone}
+                                    className="px-2.5 py-1.5 rounded-lg bg-primary text-white font-bold text-xs disabled:opacity-50"
+                                  >
+                                    {savingSelfPhone ? '...' : 'Save'}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      ) : (
+                        <div className="space-y-3">
+                          <InputField
+                            id="customerName"
+                            label="Guest Full Name"
+                            icon={User}
+                            value={customerName}
+                            onChange={e => setCustomerName(e.target.value)}
+                            placeholder="Enter guest name"
+                            error={fieldErrors.customerName}
+                          />
 
-                      <InputField
-                        id="customerPhone"
-                        label="WhatsApp Number (10 digits)"
-                        icon={Phone}
-                        type="tel"
-                        value={customerPhone}
-                        onChange={e => setCustomerPhone(e.target.value)}
-                        placeholder="9876543210"
-                        maxLength={15}
-                        error={fieldErrors.customerPhone}
-                      />
+                          <InputField
+                            id="customerEmail"
+                            label="Guest Email Address"
+                            icon={Mail}
+                            type="email"
+                            value={customerEmail}
+                            onChange={e => setCustomerEmail(e.target.value)}
+                            placeholder="guest@example.com"
+                            error={fieldErrors.customerEmail}
+                          />
+
+                          <div>
+                            <label htmlFor="customerPhone" className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
+                              Guest WhatsApp Number
+                            </label>
+                            <div className="flex gap-2">
+                              <select
+                                aria-label="Guest country code"
+                                value={customerCountryCode}
+                                onChange={(e) => setCustomerCountryCode(e.target.value)}
+                                className="px-2.5 py-2.5 border border-gray-200 rounded-xl text-xs font-semibold bg-white"
+                              >
+                                {COUNTRY_CODES.map((c) => <option key={c.code} value={c.code}>{c.code}</option>)}
+                              </select>
+                              <div className="relative flex-1">
+                                <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">
+                                  <Phone size={15} />
+                                </span>
+                                <input
+                                  id="customerPhone"
+                                  type="tel"
+                                  value={customerPhone}
+                                  onChange={e => setCustomerPhone(e.target.value)}
+                                  placeholder="9876543210"
+                                  maxLength={18}
+                                  className={`w-full pl-9 pr-4 py-2.5 border rounded-xl text-sm focus:outline-none focus:ring-2 transition-all ${
+                                    fieldErrors.customerPhone ? 'border-red-400 focus:ring-red-400 bg-red-50' : 'border-gray-200 focus:ring-primary bg-white'
+                                  }`}
+                                />
+                              </div>
+                            </div>
+                            {fieldErrors.customerPhone && (
+                              <p className="text-xs text-red-500 mt-1 font-medium">{fieldErrors.customerPhone}</p>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <div>
+                        <label htmlFor="specialInstructions" className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
+                          Special Food Instructions (optional · {specialInstructions.length}/250)
+                        </label>
+                        <textarea
+                          id="specialInstructions"
+                          rows={2}
+                          maxLength={250}
+                          value={specialInstructions}
+                          onChange={(e) => setSpecialInstructions(e.target.value.slice(0, 250))}
+                          placeholder="Less spicy, less oil, no onion, no garlic..."
+                          className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-white resize-none"
+                        />
+                      </div>
 
                       <div>
                         <label htmlFor="bookingTime" className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
@@ -556,7 +840,12 @@ export default function RestaurantDetails() {
                             id="bookingTime"
                             type="datetime-local"
                             value={bookingTime}
-                            onChange={e => setBookingTime(e.target.value)}
+                            onChange={e => {
+                              const nextTime = e.target.value;
+                              setBookingTime(nextTime);
+                              setSelectedSeats([]);
+                              refreshRestaurant(nextTime);
+                            }}
                             className="w-full pl-9 pr-4 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-white"
                           />
                         </div>
@@ -567,6 +856,12 @@ export default function RestaurantDetails() {
                     </div>
 
 
+
+                    {bookingError && (
+                      <div className="bg-red-50 border border-red-200 text-red-700 text-xs font-bold p-3 rounded-xl">
+                        {bookingError}
+                      </div>
+                    )}
 
                     <button
                       id="confirmBookingBtn"

@@ -1,6 +1,7 @@
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { useState, useEffect } from 'react';
 import { LogOut, LayoutDashboard, Utensils, Map as MapIcon, Sparkles } from 'lucide-react';
+import { API } from '@/lib/api';
 
 export const LogoIcon = () => (
   <svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
@@ -23,7 +24,7 @@ export default function Navbar() {
   const [role, setRole] = useState(null);
 
   useEffect(() => {
-    fetch('http://localhost:5000/api/auth/me', { credentials: "include" })
+    fetch(`${API}/api/auth/me`, { credentials: "include" })
       .then(res => res.json())
       .then(data => {
         if (data.user) {
@@ -36,7 +37,7 @@ export default function Navbar() {
   }, [pathname]);
 
   const handleLogout = async () => {
-    await fetch('http://localhost:5000/api/auth/logout', { credentials: "include",  method: 'POST' });
+    await fetch(`${API}/api/auth/logout`, { credentials: "include", method: 'POST' });
     setRole(null);
     navigate('/');
     window.location.reload();
@@ -45,7 +46,7 @@ export default function Navbar() {
   if (pathname === '/' || pathname === '/login') return null;
 
   return (
-    <div className="fixed top-0 inset-x-0 z-50 p-4 pointer-events-none">
+    <div className="fixed top-0 inset-x-0 z-40 p-4 pointer-events-none">
       <nav className="max-w-7xl mx-auto backdrop-blur-2xl bg-white/70 border border-white/60 shadow-[0_8px_30px_rgb(0,0,0,0.04)] px-6 py-3.5 rounded-2xl flex items-center justify-between pointer-events-auto transition-all duration-300">
         
         {/* LOGO */}

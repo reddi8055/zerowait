@@ -15,23 +15,14 @@ import {
   X
 } from 'lucide-react';
 import InteractiveMap from '@/components/Map';
-import { cleanImageUrl } from '@/lib/utils';
+import {
+  DEFAULT_RESTAURANT_COVER,
+  getRestaurantCoverUrl,
+  getRestaurantLogoUrl,
+} from '@/lib/utils';
+import { API } from '@/lib/api';
 
-const PLACEHOLDERS = [
-  "https://images.unsplash.com/photo-1517248135467-4c7edcad34c4?w=600&auto=format&fit=crop&q=80",
-  "https://images.unsplash.com/photo-1555396273-367ea4eb4db5?w=600&auto=format&fit=crop&q=80",
-  "https://images.unsplash.com/photo-1552566626-52f8b828add9?w=600&auto=format&fit=crop&q=80",
-  "https://images.unsplash.com/photo-1514933651103-005eec06c04b?w=600&auto=format&fit=crop&q=80"
-];
-
-const getRestaurantImage = (rest) => {
-  if (rest.imageUrl && rest.imageUrl.trim() !== '') {
-    return cleanImageUrl(rest.imageUrl);
-  }
-  // Deterministic fallback based on _id
-  const charCodeSum = (rest._id || '').split('').reduce((sum, char) => sum + char.charCodeAt(0), 0);
-  return PLACEHOLDERS[charCodeSum % PLACEHOLDERS.length];
-};
+const getRestaurantImage = (rest) => getRestaurantCoverUrl(rest);
 
 const getStatusDetails = (rest) => {
   if (!rest.isOpen) {
@@ -68,7 +59,7 @@ const generateAiInsight = (rest) => {
     return "Perfect booking window! 0-wait detected. Pre-ordering ensures immediate seating & food allocation on arrival.";
   }
   if (waitTime <= 15) {
-    return "Optimal throughput active. Seating wait is minimal. Book now to bypass standard kitchen check-in delays.";
+    return "Optimal throughput active. Seating wait is minimal. Book now to bypass standard kitchen wait delays.";
   }
   if (waitTime <= 30) {
     return "Moderate congestion. Pre-ordering food now is highly recommended to lock in current prep-queue priorities.";
@@ -88,7 +79,7 @@ export default function MapPage() {
   const [showSearch, setShowSearch] = useState(false);
 
   useEffect(() => {
-    fetch('http://localhost:5000/api/restaurants', { credentials: 'include' })
+    fetch(`${API}/api/restaurants`, { credentials: 'include' })
       .then((res) => {
         if (!res.ok) throw new Error('Failed to load restaurants');
         return res.json();
@@ -268,6 +259,7 @@ export default function MapPage() {
                 {filteredRestaurants.map((rest) => {
                   const status = getStatusDetails(rest);
                   const imageSrc = getRestaurantImage(rest);
+                  const logoSrc = getRestaurantLogoUrl(rest);
                   const aiInsight = generateAiInsight(rest);
 
                   return (
@@ -275,14 +267,27 @@ export default function MapPage() {
                       key={rest._id}
                       className="group bg-white rounded-3xl border border-slate-100/90 shadow-sm overflow-hidden flex flex-col hover:-translate-y-1 hover:shadow-md transition-all duration-300 relative"
                     >
-                      {/* Image Area with Rating Nested */}
+                      {/* Image Area with Rating & Optional Logo Nested */}
                       <div className="relative h-48 overflow-hidden bg-slate-100">
                         <img
                           src={imageSrc}
                           alt={rest.name}
+                          onError={(e) => {
+                            if (!e.currentTarget.src.endsWith(DEFAULT_RESTAURANT_COVER)) {
+                              e.currentTarget.src = DEFAULT_RESTAURANT_COVER;
+                            }
+                          }}
                           className="w-full h-full object-cover transition-transform duration-500 ease-in-out group-hover:scale-105"
                           referrerPolicy="no-referrer"
                         />
+                        {logoSrc && (
+                          <img
+                            src={logoSrc}
+                            alt={`${rest.name} logo`}
+                            className="absolute top-3 left-3 w-11 h-11 rounded-xl object-cover border-2 border-white shadow-md bg-white"
+                            referrerPolicy="no-referrer"
+                          />
+                        )}
                         <div className="absolute inset-0 bg-gradient-to-t from-black/20 to-transparent" />
                         
                         {/* Amber Star Rating Badge nested in corner */}
@@ -341,7 +346,7 @@ export default function MapPage() {
 
                         {/* Booking CTA Button */}
                         <Link
-                          to={`/restaurant/${rest._id}`}
+                          to={`/book/${rest._id}`}
                           className="mt-auto w-full bg-slate-900 hover:bg-primary text-white py-3 px-4 rounded-xl text-xs font-bold transition-all duration-300 flex items-center justify-center gap-2 group-hover:shadow-md group-hover:shadow-orange-200/50 group/btn"
                         >
                           Book Table & Order

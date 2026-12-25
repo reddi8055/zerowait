@@ -10,7 +10,7 @@ export default function FloatingBackground() {
   }
 
   return (
-    <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden">
+    <div className="fixed inset-0 pointer-events-none -z-10 overflow-hidden">
       <div className="absolute -top-20 -left-20 w-96 h-96 bg-orange-200/30 rounded-full blur-[100px]"></div>
       <div className="absolute top-1/2 -right-20 w-80 h-80 bg-primary/10 rounded-full blur-[80px]"></div>
       <div className="absolute -bottom-40 left-1/3 w-[500px] h-[500px] bg-yellow-200/20 rounded-full blur-[120px]"></div>
