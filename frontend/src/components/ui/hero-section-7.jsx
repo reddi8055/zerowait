@@ -1,31 +1,30 @@
-import React from "react";
 import { cn } from "../../lib/utils";
 import { ChevronUp, ChevronDown } from "lucide-react";
 
 export function HeroSection7({ className }) {
   const floatingAssets = [
     {
-      src: "https://images.unsplash.com/photo-1568901346375-23c9450c58cd?q=80&w=600&auto=format&fit=crop",
+      src: "/pizza.png",
       className: "top-[15%] left-[5%] md:top-[20%] md:left-[10%] w-32 sm:w-48 md:w-56 animate-float-1",
-      alt: "Gourmet Burger"
-    },
-    {
-      src: "https://images.unsplash.com/photo-1496116218417-1a781b1c416c?q=80&w=600&auto=format&fit=crop",
-      className: "bottom-[20%] left-[8%] md:bottom-[15%] md:left-[15%] w-28 sm:w-40 md:w-48 animate-float-2 delay-[100ms]",
-      alt: "Dumpling Basket"
-    },
-    {
-      src: "https://images.unsplash.com/photo-1565299624946-b28f40a0ae38?q=80&w=600&auto=format&fit=crop",
-      className: "top-[25%] right-[5%] md:top-[15%] md:right-[12%] w-36 sm:w-52 md:w-64 animate-float-3 delay-[300ms]",
       alt: "Hot Pizza"
     },
     {
-      src: "https://images.unsplash.com/photo-1628294895950-9805252327bc?q=80&w=600&auto=format&fit=crop",
-      className: "top-[10%] right-[30%] w-12 sm:w-16 md:w-20 animate-float-4 delay-[500ms] rounded-full",
-      alt: "Mint Garnish"
+      src: "/momos.png",
+      className: "bottom-[20%] left-[8%] md:bottom-[15%] md:left-[15%] w-28 sm:w-40 md:w-48 animate-float-2 delay-[100ms]",
+      alt: "Steamed Momos"
     },
     {
-      src: "https://images.unsplash.com/photo-1607301405390-d831c242f59b?q=80&w=600&auto=format&fit=crop",
+      src: "/placeholders/food-main.svg",
+      className: "top-[25%] right-[5%] md:top-[15%] md:right-[12%] w-36 sm:w-52 md:w-64 animate-float-3 delay-[300ms]",
+      alt: "Main Dish"
+    },
+    {
+      src: "/placeholders/food-starter.svg",
+      className: "top-[10%] right-[30%] w-12 sm:w-16 md:w-20 animate-float-4 delay-[500ms] rounded-full",
+      alt: "Starter Dish"
+    },
+    {
+      src: "/tomato.png",
       className: "bottom-[15%] right-[10%] md:bottom-[20%] md:right-[20%] w-20 sm:w-28 md:w-32 animate-float-5 delay-[200ms] rounded-full",
       alt: "Fresh Tomato"
     }

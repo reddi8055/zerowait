@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 450" fill="none">
+  <rect width="600" height="450" fill="#FFF7ED"/>
+  <circle cx="130" cy="90" r="110" fill="#FB923C" fill-opacity="0.18"/>
+  <circle cx="300" cy="200" r="96" fill="#FFFFFF" stroke="#EA580C" stroke-width="8"/>
+  <path d="M242 214h116c-6 32-30 52-58 52s-52-20-58-52z" fill="#FDBA74"/>
+  <path d="M254 202c14-18 78-18 92 0" stroke="#EA580C" stroke-width="8" stroke-linecap="round"/>
+  <text x="300" y="352" text-anchor="middle" font-family="system-ui, sans-serif" font-size="22" font-weight="800" fill="#9A3412">Main Course</text>
+</svg>
+

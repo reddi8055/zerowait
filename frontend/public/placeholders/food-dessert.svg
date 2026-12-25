@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 450" fill="none">
+  <rect width="600" height="450" fill="#FDF2F8"/>
+  <circle cx="490" cy="360" r="120" fill="#F472B6" fill-opacity="0.16"/>
+  <circle cx="300" cy="200" r="95" fill="#FFFFFF" stroke="#DB2777" stroke-width="8"/>
+  <path d="M250 225h100l-12 36h-76l-12-36z" fill="#FBCFE8" stroke="#DB2777" stroke-width="6" stroke-linejoin="round"/>
+  <circle cx="300" cy="182" r="24" fill="#F9A8D4" stroke="#DB2777" stroke-width="6"/>
+  <text x="300" y="352" text-anchor="middle" font-family="system-ui, sans-serif" font-size="22" font-weight="800" fill="#9D174D">Dessert</text>
+</svg>
+

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" fill="none">
+  <defs>
+    <linearGradient id="bgCover" x1="0" y1="0" x2="1200" y2="600" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF7ED"/>
+      <stop offset="55%" stop-color="#FFEDD5"/>
+      <stop offset="100%" stop-color="#FED7AA"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="600" fill="url(#bgCover)"/>
+  <circle cx="980" cy="140" r="190" fill="#FB923C" fill-opacity="0.16"/>
+  <circle cx="220" cy="480" r="220" fill="#F97316" fill-opacity="0.12"/>
+  <g transform="translate(520 205)" stroke="#EA580C" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M80 18v116"/>
+    <path d="M56 18v44c0 16 10 26 24 26s24-10 24-26V18"/>
+    <path d="M132 18v116"/>
+    <path d="M132 18c18 14 24 38 14 58h-14"/>
+    <rect x="20" y="10" width="170" height="145" rx="34" stroke="#F97316" stroke-opacity="0.35" stroke-width="6"/>
+  </g>
+  <text x="600" y="425" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="30" font-weight="800" fill="#9A3412">ZeroWait Dining Partner</text>
+  <text x="600" y="462" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="18" font-weight="600" fill="#C2410C" fill-opacity="0.8">Default Restaurant Cover</text>
+</svg>
+

@@ -1,30 +1,55 @@
 import { clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { API } from "./api";
+
+export const DEFAULT_RESTAURANT_COVER = "/placeholders/restaurant-cover.svg";
+export const DEFAULT_RESTAURANT_LOGO = "/placeholders/restaurant-logo.svg";
+
+const FOOD_PLACEHOLDERS = {
+  starter: "/placeholders/food-starter.svg",
+  main: "/placeholders/food-main.svg",
+  dessert: "/placeholders/food-dessert.svg",
+  drink: "/placeholders/food-drink.svg",
+};
 
 export function cn(...inputs) {
   return twMerge(clsx(inputs));
 }
 
-export function cleanImageUrl(url) {
-  if (!url) return url;
-  try {
-    let targetUrl = url.trim();
-    if (!/^https?:\/\//i.test(targetUrl)) {
-      targetUrl = 'https://' + targetUrl;
-    }
-    const parsed = new URL(targetUrl);
-    if (parsed.hostname.includes('unsplash.com') || parsed.hostname.includes('splash.com')) {
-      const pathname = parsed.pathname;
-      const photosMatch = pathname.match(/^\/photos\/([a-zA-Z0-9_-]+)/);
-      if (photosMatch) {
-        const fullSegment = photosMatch[1];
-        const parts = fullSegment.split('-');
-        const photoId = parts[parts.length - 1];
-        return `https://unsplash.com/photos/${photoId}/download?force=true`;
-      }
-    }
-  } catch (e) {
-    // Ignore error
+export function getDefaultFoodImage(category) {
+  return FOOD_PLACEHOLDERS[category] || FOOD_PLACEHOLDERS.main;
+}
+
+export function resolveImageUrl(url, fallback = "") {
+  if (!url || typeof url !== "string") return fallback;
+  const trimmed = url.trim();
+  if (!trimmed) return fallback;
+
+  // Normalize legacy hardcoded local upload URLs onto the configured API base
+  if (trimmed.startsWith("http://localhost:5000/uploads/")) {
+    return `${API}${trimmed.slice("http://localhost:5000".length)}`;
   }
-  return url;
+  if (trimmed.startsWith("/uploads/")) {
+    return `${API}${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function getRestaurantCoverUrl(rest) {
+  const raw = rest?.coverImage?.url || rest?.imageUrl || "";
+  return resolveImageUrl(raw, DEFAULT_RESTAURANT_COVER);
+}
+
+export function getRestaurantLogoUrl(rest) {
+  const raw = rest?.logo?.url || "";
+  return resolveImageUrl(raw, "");
+}
+
+export function getMenuItemImageUrl(item) {
+  const raw = item?.image?.url || item?.imageUrl || "";
+  return resolveImageUrl(raw, getDefaultFoodImage(item?.category));
+}
+
+export function cleanImageUrl(url) {
+  return resolveImageUrl(url, "");
 }

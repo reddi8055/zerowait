@@ -8,6 +8,8 @@ const MenuItemCard = React.forwardRef(
     {
       className,
       imageUrl,
+      fallbackUrl = "/placeholders/food-main.svg",
+      description = "",
       isVegetarian,
       name,
       price,
@@ -20,6 +22,7 @@ const MenuItemCard = React.forwardRef(
     ref
   ) => {
     const savings = originalPrice - price;
+    const resolvedSrc = cleanImageUrl(imageUrl) || fallbackUrl;
 
     // --- ANIMATION VARIANTS ---
     const cardVariants = {
@@ -52,10 +55,15 @@ const MenuItemCard = React.forwardRef(
         {...props}
       >
         {/* --- IMAGE & ADD BUTTON CONTAINER --- */}
-        <div className="relative overflow-hidden rounded-t-xl">
+        <div className="relative overflow-hidden rounded-t-xl bg-gray-100">
           <img
-            src={cleanImageUrl(imageUrl)}
+            src={resolvedSrc}
             alt={name}
+            onError={(e) => {
+              if (e.currentTarget.src !== window.location.origin + fallbackUrl) {
+                e.currentTarget.src = fallbackUrl;
+              }
+            }}
             className="object-cover w-full h-48 transition-transform duration-300 ease-in-out group-hover:scale-105"
             referrerPolicy="no-referrer"
           />
@@ -107,8 +115,11 @@ const MenuItemCard = React.forwardRef(
           {/* --- QUANTITY --- */}
           <p className="mt-1 text-sm text-muted-foreground">{quantity}</p>
           
-          {/* --- ITEM NAME --- */}
+          {/* --- ITEM NAME & DESCRIPTION --- */}
           <h3 className="mt-2 text-base font-semibold leading-tight text-foreground">{name}</h3>
+          {description && (
+            <p className="mt-1 text-xs text-muted-foreground line-clamp-2">{description}</p>
+          )}
           
           {/* --- PREP TIME --- */}
           <div className="flex items-center gap-1.5 mt-auto pt-2 text-xs text-muted-foreground">

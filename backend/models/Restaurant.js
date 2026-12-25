@@ -1,5 +1,14 @@
 import mongoose from 'mongoose';
 
+const ManagedImageSchema = new mongoose.Schema(
+  {
+    url:      { type: String, default: '' },
+    publicId: { type: String, default: '' },
+    provider: { type: String, enum: ['none', 'cloudinary', 'local', 'external'], default: 'none' },
+  },
+  { _id: false }
+);
+
 const RestaurantSchema = new mongoose.Schema(
   {
     ownerId:        { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -18,10 +27,16 @@ const RestaurantSchema = new mongoose.Schema(
     isOpen:         { type: Boolean, default: false },
     currentWaitTime:{ type: Number, default: 0 },
     rating:         { type: Number, default: 0 },
-    imageUrl:       { type: String },
+    imageUrl:       { type: String, default: '' },
+    coverImage:     { type: ManagedImageSchema, default: () => ({}) },
+    logo:           { type: ManagedImageSchema, default: () => ({}) },
     description:    { type: String },
     capacity:       { type: Number, default: 0 },
     seatsPerTable:  { type: Number, default: 4 },
+    // ─── Notification channel preferences ─────────────────────────
+    notifyViaWhatsApp: { type: Boolean, default: true },
+    notifyViaEmail:    { type: Boolean, default: true },
+    // ──────────────────────────────────────────────────────────────
     totalReviews:   { type: Number, default: 0 },
     reviews: [
       {
