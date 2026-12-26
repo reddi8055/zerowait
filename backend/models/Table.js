@@ -13,6 +13,8 @@ const TableSchema = new mongoose.Schema(
     },
     currentBookingId: { type: mongoose.Schema.Types.ObjectId, ref: 'Booking', default: null },
     bookingLockExpiresAt: { type: Date, default: null, select: false },
+    checkInNonce: { type: String, select: false },
+    checkInTokenHash: { type: String, select: false },
     statusUpdatedAt: { type: Date, default: Date.now },
   },
   { timestamps: true }

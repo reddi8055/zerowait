@@ -15,6 +15,10 @@ import {
   StorageConfigError,
 } from '../utils/imageStorage.js';
 import { serializeMenuItem } from './menuController.js';
+import {
+  createTableCheckInToken,
+  generateBookingQRCode,
+} from '../utils/qr.js';
 
 export function serializeRestaurant(doc) {
   if (!doc) return doc;
@@ -806,6 +810,49 @@ export const addReview = async (req, res) => {
   } catch (error) {
     console.error('Error adding review:', error);
     res.status(500).json({ error: 'Failed to add review' });
+  }
+};
+
+export const getMyTableQR = async (req, res) => {
+  try {
+    const { tableId } = req.params;
+    if (!mongoose.isValidObjectId(tableId)) {
+      return res.status(400).json({ error: 'Invalid table ID.' });
+    }
+
+    const restaurant = await Restaurant.findOne({ ownerId: req.user.id });
+    if (!restaurant) return res.status(404).json({ error: 'Restaurant not found.' });
+
+    const table = await Table.findOne({
+      _id: tableId,
+      restaurantId: restaurant._id,
+    }).select('+checkInNonce +checkInTokenHash');
+    if (!table) return res.status(404).json({ error: 'Table not found for your restaurant.' });
+
+    const { nonce, tokenHash, payload } = createTableCheckInToken(
+      restaurant._id.toString(),
+      table._id.toString(),
+      table.checkInNonce || null
+    );
+    if (!table.checkInNonce || table.checkInTokenHash !== tokenHash) {
+      table.checkInNonce = nonce;
+      table.checkInTokenHash = tokenHash;
+      await table.save();
+    }
+
+    const { qrDataUrl } = await generateBookingQRCode(payload);
+    return res.json({
+      tableId: table._id.toString(),
+      tableName: table.tableName,
+      restaurantId: restaurant._id.toString(),
+      qrDataUrl,
+      qrPayload: payload,
+      limitation:
+        'A QR alone proves that both valid codes were presented, but cannot independently prove a person is physically at the table if the codes are copied.',
+    });
+  } catch (error) {
+    console.error('[Table] getMyTableQR error:', error);
+    return res.status(500).json({ error: 'Failed to generate table check-in QR.' });
   }
 };
 

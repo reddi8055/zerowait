@@ -86,6 +86,7 @@ export default function RestaurantDashboard() {
   const [refreshError, setRefreshError] = useState('');
   const [busyBookingId, setBusyBookingId] = useState(null);
   const [tableBusyId, setTableBusyId] = useState(null);
+  const [tableQrModal, setTableQrModal] = useState(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const pollInFlightRef = useRef(false);
 
@@ -228,12 +229,17 @@ export default function RestaurantDashboard() {
     const poll = async () => {
       try {
         const res = await fetch(`${API}/api/whatsapp/status`, { credentials: 'include' });
+        if (res.status === 403) {
+          setWaStatus('admin-managed');
+          setWaQr(null);
+          return;
+        }
         if (res.ok) { const d = await res.json(); setWaStatus(d.status); setWaQr(d.qrDataUrl); }
       } catch {
         // ignore transient poll failures
       }
     };
-    const intervalMs = waStatus === 'ready' ? 15000 : 3000;
+    const intervalMs = waStatus === 'ready' ? 15000 : waStatus === 'admin-managed' ? 60000 : 3000;
     const init = setTimeout(poll, 500);
     const id = setInterval(poll, intervalMs);
     return () => {
@@ -754,16 +760,19 @@ export default function RestaurantDashboard() {
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
         body: JSON.stringify({
-          phone: qrSendViaWa ? selectedBooking.customerPhone : null,
+          bookingId: selectedBooking._id,
           message: quickMsg,
           sendViaEmail: qrSendViaEmail,
-          customerEmail: selectedBooking.customerEmail,
-          customerName: selectedBooking.customerName,
+          sendViaWhatsApp: qrSendViaWa,
           restaurantName: restaurant?.name || 'Restaurant',
         })
       });
       if (res.ok) {
-        setMsgResult('✅ Message sent!');
+        const data = await res.json();
+        const whatsappStatus = data.results?.whatsapp;
+        const emailStatus = data.results?.email;
+        const delivered = whatsappStatus === 'sent' || emailStatus === 'sent';
+        setMsgResult(delivered ? '✅ Message sent!' : '⚠️ Message not delivered; it was skipped or unavailable.');
         setQuickMsg('');
         setTimeout(() => setMsgResult(''), 3000);
       } else {
@@ -813,6 +822,12 @@ export default function RestaurantDashboard() {
   );
   const completedOrders = bookings.filter((b) => b.status === 'completed');
   const cancelledOrders = bookings.filter((b) => b.status === 'cancelled');
+  const awaitingArrivalOrders = bookings.filter(
+    (b) => b.status === 'confirmed'
+      && b.checkInStatus !== 'checked_in'
+      && Array.isArray(b.items)
+      && b.items.length > 0
+  );
 
   return (
     <div className="space-y-6 pb-16">
@@ -1049,7 +1064,7 @@ export default function RestaurantDashboard() {
                   <ChefHat className="text-primary" size={24} /> Kitchen Display System (Advance Prep)
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Confirmed pre-orders enter automatically according to reservation schedules — prepare before guest arrival to eliminate waiting.
+                  Pre-orders enter only after customer table check-in. Awaiting-arrival bookings remain outside the active kitchen.
                 </p>
               </div>
               <button
@@ -1061,14 +1076,40 @@ export default function RestaurantDashboard() {
               </button>
             </div>
 
-            {kitchenQueue.length === 0 && servedOrders.length === 0 ? (
+            {kitchenQueue.length === 0 && servedOrders.length === 0 && awaitingArrivalOrders.length === 0 ? (
               <div className="text-center py-10 text-gray-400 bg-gray-50 rounded-2xl border border-dashed border-gray-200">
                 <ChefHat size={40} className="mx-auto mb-3 opacity-30" />
                 <p className="font-semibold">No active food preparation orders right now.</p>
-                <p className="text-sm mt-1">Confirmed customer food pre-orders will appear here automatically.</p>
+                <p className="text-sm mt-1">Checked-in customer pre-orders will appear here after arrival.</p>
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                {/* Awaiting arrival is kept outside the active kitchen queue */}
+                <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-2xl p-4">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-black text-slate-800 flex items-center gap-2 text-base">
+                      <CalendarCheck className="text-slate-600" size={18} /> Awaiting Customer Arrival ({awaitingArrivalOrders.length})
+                    </h3>
+                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700">No kitchen release</span>
+                  </div>
+                  {awaitingArrivalOrders.length === 0 ? (
+                    <p className="text-xs text-slate-500 italic py-4 text-center">No pre-orders are awaiting arrival.</p>
+                  ) : awaitingArrivalOrders.map((booking) => (
+                    <div key={booking._id} className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
+                      <h4 className="font-bold text-gray-900">
+                        {booking.recipient?.name || booking.customerName || 'Guest'}
+                      </h4>
+                      <p className="text-xs text-slate-600 mt-1">
+                        {booking.tableIds?.map((t) => t.tableName).join(', ') || 'Table TBD'} •
+                        {' '}{formatDateTimeShort(booking.reservationStart || booking.bookingTime)}
+                      </p>
+                      <p className="text-[11px] font-semibold text-slate-500 mt-2">
+                        Kitchen locked until successful table check-in.
+                      </p>
+                    </div>
+                  ))}
+                </div>
+
                 {/* 1. DUE FOR PREPARATION */}
                 <div className="space-y-3 bg-orange-50/60 border-2 border-orange-300 rounded-2xl p-4">
                   <div className="flex items-center justify-between">
@@ -1583,6 +1624,24 @@ export default function RestaurantDashboard() {
                           </button>
                         )}
                       </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const res = await fetch(`${API}/api/restaurants/mine/tables/${table._id}/qr`, {
+                              credentials: 'include',
+                            });
+                            const data = await res.json();
+                            if (res.ok) setTableQrModal(data);
+                            else setStatusError(data.error || 'Could not generate table QR.');
+                          } catch {
+                            setStatusError('Could not generate table QR.');
+                          }
+                        }}
+                        className="text-[11px] font-bold px-2 py-2 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100"
+                      >
+                        Show Table QR
+                      </button>
                     </div>
                   );
                 })}
@@ -1944,6 +2003,8 @@ export default function RestaurantDashboard() {
                   ? 'bg-blue-100 text-blue-700 border border-blue-200'
                   : waStatus === 'qr'
                   ? 'bg-yellow-100 text-yellow-700 border border-yellow-200'
+                  : waStatus === 'admin-managed'
+                  ? 'bg-gray-100 text-gray-600 border border-gray-200'
                   : 'bg-gray-100 text-gray-500 border border-gray-200'
               }`}>
                 <span className={`w-2 h-2 rounded-full ${
@@ -1955,11 +2016,17 @@ export default function RestaurantDashboard() {
                 {waStatus === 'ready' ? 'Connected' :
                  waStatus === 'authenticated' ? 'Authenticating' :
                  waStatus === 'qr' ? 'Scan QR Code' :
+                 waStatus === 'admin-managed' ? 'Admin managed' :
                  'Disconnected'}
               </span>
             </div>
 
-            {waStatus === 'ready' ? (
+            {waStatus === 'admin-managed' ? (
+              <div className="bg-gray-50 border border-gray-200 rounded-2xl p-6 text-center">
+                <p className="font-bold text-gray-700">WhatsApp session is centrally managed</p>
+                <p className="text-sm text-gray-500 mt-1">An administrator or the configured WhatsApp manager controls the shared session.</p>
+              </div>
+            ) : waStatus === 'ready' ? (
               <div className="bg-green-50 border border-green-200 rounded-2xl p-6 text-center">
                 <CheckCircle size={48} className="text-green-500 mx-auto mb-3" />
                 <p className="font-bold text-green-800 text-lg">Connected!</p>
@@ -2340,6 +2407,26 @@ export default function RestaurantDashboard() {
             ))}
           </div>
 
+        </div>
+      )}
+
+      {tableQrModal && (
+        <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white w-full max-w-sm p-6 rounded-3xl text-center space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="text-left">
+                <p className="text-xs font-black uppercase tracking-widest text-blue-600">Table Check-In QR</p>
+                <h2 className="text-xl font-black text-slate-900 mt-1">{tableQrModal.tableName}</h2>
+              </div>
+              <button type="button" onClick={() => setTableQrModal(null)} className="p-2 rounded-xl bg-slate-100 text-slate-600">
+                <X size={18} />
+              </button>
+            </div>
+            <img src={tableQrModal.qrDataUrl} alt={`${tableQrModal.tableName} check-in QR`} className="w-64 h-64 mx-auto rounded-2xl border-2 border-blue-200 p-2" />
+            <p className="text-xs text-slate-500 leading-relaxed">
+              Place this QR at the assigned table. Customers must also present their signed booking pass.
+            </p>
+          </div>
         </div>
       )}
 

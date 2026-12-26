@@ -131,8 +131,8 @@ export default function BookingConfirmed({ booking, restaurant, guests, bookingT
 
           <p className="text-xs text-gray-600 font-medium leading-relaxed">
             {anyNotifFailed
-              ? 'Your booking is confirmed and food preparation is scheduled automatically. Some notifications could not be sent.'
-              : 'Confirmation details were queued for your selected email and WhatsApp number. No QR scan is required to start kitchen preparation.'}
+              ? 'Your booking is confirmed and awaiting your arrival. The kitchen is not released until table check-in. Some notifications could not be sent.'
+              : 'Confirmation details were sent or queued for the selected recipient. Scan the assigned table QR after arrival to release the kitchen.'}
           </p>
 
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">

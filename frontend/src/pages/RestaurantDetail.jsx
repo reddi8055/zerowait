@@ -385,7 +385,7 @@ export default function RestaurantDetails() {
                   className="w-40 h-40 mx-auto rounded-xl border border-gray-200 p-2 bg-white"
                 />
                 <p className="text-xs text-gray-600 font-medium">
-                  Your food preparation starts automatically per schedule—no QR check-in required.
+                  Your food preparation starts after you scan the table QR at the restaurant.
                 </p>
                 <a
                   href={bookingResult.qr.qrDataUrl}

@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { API } from '@/lib/api';
+import TableCheckInScanner from '@/components/booking/TableCheckInScanner';
 
 function loadRazorpayScript() {
   return new Promise((resolve) => {
@@ -63,6 +64,9 @@ function getFriendlyOrderMessage(order) {
   }
   if (!order.items || order.items.length === 0) {
     return 'Your table reservation is confirmed for your selected date and time.';
+  }
+  if (order.checkInStatus !== 'checked_in') {
+    return 'Please scan the table QR at your assigned table. Kitchen preparation will begin after check-in.';
   }
   if (order.kitchenCategory === 'due_for_preparation' || order.isDueForPreparation) {
     return 'The restaurant will start preparing your food soon.';
@@ -130,6 +134,7 @@ export default function MyOrders() {
   const [resendingQr, setResendingQr] = useState(false);
   const [regeneratingQr, setRegeneratingQr] = useState(false);
   const [copiedPayload, setCopiedPayload] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
 
   const fetchOrders = useCallback(async ({ background = false } = {}) => {
     if (inFlightRef.current) return;
@@ -462,7 +467,7 @@ export default function MyOrders() {
             <Utensils className="text-primary" size={32} /> My Orders & Live Prep
           </h1>
           <p className="text-gray-500 text-sm">
-            Track your reservation schedule and live kitchen preparation status. Your restaurant prepares pre-ordered food automatically ahead of arrival.
+            Track your reservation and live kitchen status. Pre-ordered food is released to the kitchen after your table QR check-in.
           </p>
         </div>
         <button
@@ -738,10 +743,19 @@ export default function MyOrders() {
                   className="w-56 h-56 mx-auto rounded-2xl border-2 border-orange-200 p-2 bg-white shadow-sm"
                 />
                 <p className="text-xs text-gray-600 font-medium leading-relaxed">
-                  Optional confirmation reference. Your pre-ordered food is prepared automatically according to your reservation schedule — no QR scan or check-in is required.
+                  Use this booking pass together with the table QR when you arrive. Kitchen preparation starts only after successful table check-in.
                 </p>
 
                 <div className="flex flex-wrap justify-center gap-2">
+                  {qrModal.qrPayload && qrModal.status === 'confirmed' && (
+                    <button
+                      type="button"
+                      onClick={() => setScannerOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-green-600 text-white hover:bg-green-700"
+                    >
+                      <QrCode size={14} /> Scan at Table
+                    </button>
+                  )}
                   {qrModal.qrDataUrl && (
                     <a
                       href={qrModal.qrDataUrl}
@@ -788,6 +802,23 @@ export default function MyOrders() {
             )}
           </div>
         </div>
+      )}
+
+      {scannerOpen && qrModal.qrPayload && (
+        <TableCheckInScanner
+          bookingId={qrModal.bookingId}
+          bookingQrPayload={qrModal.qrPayload}
+          onClose={() => setScannerOpen(false)}
+          onSuccess={() => {
+            setScannerOpen(false);
+            setQrModal((prev) => ({
+              ...prev,
+              status: 'confirmed',
+              isOpen: false,
+            }));
+            fetchOrders();
+          }}
+        />
       )}
 
       {/* Review Modal */}

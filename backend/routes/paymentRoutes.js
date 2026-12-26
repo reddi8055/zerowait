@@ -14,8 +14,21 @@ import { protect } from '../middleware/authMiddleware.js';
 import Restaurant from '../models/Restaurant.js';
 import Booking from '../models/Booking.js';
 import { validateAndCalculateBookingPricing, roundCurrency } from '../utils/pricing.js';
+import RazorpayPaymentRecord from '../models/RazorpayPaymentRecord.js';
+import { rateLimit } from 'express-rate-limit';
+import { isDemoPaymentsAllowed } from '../utils/securityConfig.js';
 
 const router = express.Router();
+
+const paymentLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many payment requests. Please try again later.' },
+});
+
+router.use(paymentLimiter);
 
 /**
  * POST /api/create-order
@@ -51,6 +64,12 @@ router.post('/', protect, async (req, res) => {
       const keyId = process.env.RAZORPAY_KEY_ID;
       const keySecret = process.env.RAZORPAY_KEY_SECRET;
       if (!keyId || !keySecret || keyId === 'rzp_test_XXXXXXXX') {
+        if (process.env.NODE_ENV === 'production') {
+          return res.status(503).json({ error: 'Payment service is not configured.' });
+        }
+        if (!isDemoPaymentsAllowed()) {
+          return res.status(503).json({ error: 'Demo payments are disabled. Configure Razorpay or development demo mode.' });
+        }
         return res.json({
           orderId: null,
           amount: amountPaise,
@@ -58,6 +77,32 @@ router.post('/', protect, async (req, res) => {
           demoMode: true,
           remainingAmount: remaining,
         });
+      }
+
+      if (booking.remainingPaymentOrderId) {
+        const activeRecord = await RazorpayPaymentRecord.findOne({
+          orderId: booking.remainingPaymentOrderId,
+          userId: req.user.id,
+          bookingId: booking._id,
+          kind: 'remaining',
+          status: { $in: ['created', 'consumed'] },
+        }).lean();
+        if (activeRecord?.status === 'created') {
+          return res.json({
+            orderId: activeRecord.orderId,
+            amount: activeRecord.expectedAmountPaise,
+            currency: activeRecord.currency,
+            demoMode: false,
+            remainingAmount: remaining,
+          });
+        }
+        if (activeRecord?.status === 'consumed') {
+          return res.status(409).json({ error: 'A remaining payment is already being verified.' });
+        }
+        await Booking.updateOne(
+          { _id: booking._id, remainingPaymentOrderId: booking.remainingPaymentOrderId },
+          { $set: { remainingPaymentOrderId: '' } }
+        );
       }
 
       try {
@@ -68,6 +113,53 @@ router.post('/', protect, async (req, res) => {
           currency: 'INR',
           receipt: `zerowait_rem_${Date.now()}`,
         });
+        await RazorpayPaymentRecord.create({
+          orderId: order.id,
+          userId: req.user.id,
+          restaurantId: booking.restaurantId,
+          bookingId: booking._id,
+          kind: 'remaining',
+          expectedAmountPaise: amountPaise,
+          currency: 'INR',
+          status: 'created',
+        });
+        const claimed = await Booking.findOneAndUpdate(
+          {
+            _id: booking._id,
+            userId: req.user.id,
+            status: 'served',
+            paymentStatus: { $in: ['partial', null] },
+            remainingPaymentOrderId: { $in: ['', null] },
+          },
+          { $set: { remainingPaymentOrderId: order.id } },
+          { new: true }
+        );
+        if (!claimed) {
+          await RazorpayPaymentRecord.updateOne(
+            { orderId: order.id, status: 'created' },
+            { $set: { status: 'failed' } }
+          );
+          const latestBooking = await Booking.findById(booking._id).lean();
+          const winningRecord = latestBooking?.remainingPaymentOrderId
+            ? await RazorpayPaymentRecord.findOne({
+                orderId: latestBooking.remainingPaymentOrderId,
+                userId: req.user.id,
+                bookingId: booking._id,
+                kind: 'remaining',
+                status: 'created',
+              }).lean()
+            : null;
+          if (winningRecord) {
+            return res.json({
+              orderId: winningRecord.orderId,
+              amount: winningRecord.expectedAmountPaise,
+              currency: winningRecord.currency,
+              demoMode: false,
+              remainingAmount: remaining,
+            });
+          }
+          return res.status(409).json({ error: 'Remaining payment state changed. Please refresh and try again.' });
+        }
         return res.json({
           orderId: order.id,
           amount: order.amount,
@@ -75,14 +167,9 @@ router.post('/', protect, async (req, res) => {
           demoMode: false,
           remainingAmount: remaining,
         });
-      } catch {
-        return res.json({
-          orderId: null,
-          amount: amountPaise,
-          currency: 'INR',
-          demoMode: true,
-          remainingAmount: remaining,
-        });
+      } catch (error) {
+        console.error('[Payment] Remaining Razorpay order creation failed:', error);
+        return res.status(503).json({ error: 'Razorpay order creation failed.' });
       }
     }
 
@@ -111,7 +198,12 @@ router.post('/', protect, async (req, res) => {
     const keySecret   = process.env.RAZORPAY_KEY_SECRET;
 
     if (!keyId || !keySecret || keyId === 'rzp_test_XXXXXXXX') {
-      console.warn('[Payment] ⚠️  Razorpay keys not configured — running in demo mode.');
+      if (process.env.NODE_ENV === 'production') {
+        return res.status(503).json({ error: 'Payment service is not configured.' });
+      }
+      if (!isDemoPaymentsAllowed()) {
+        return res.status(503).json({ error: 'Demo payments are disabled. Configure Razorpay or ALLOW_DEMO_PAYMENTS=true.' });
+      }
       return res.json({
         orderId: null,
         amount: amountPaise,
@@ -130,20 +222,9 @@ router.post('/', protect, async (req, res) => {
     try {
       const mod = await import('razorpay');
       Razorpay  = mod.default;
-    } catch {
-      console.warn('[Payment] ⚠️  razorpay package not installed — running in demo mode.');
-      return res.json({
-        orderId: null,
-        amount: amountPaise,
-        currency: 'INR',
-        demoMode: true,
-        pricing: {
-          subtotal: pricing.subtotal,
-          taxAmount: pricing.taxAmount,
-          totalAmount: pricing.totalAmount,
-          advanceAmount: pricing.advanceAmount,
-        },
-      });
+    } catch (error) {
+      console.error('[Payment] Razorpay integration import failed:', error);
+      return res.status(503).json({ error: 'Razorpay payment integration is unavailable.' });
     }
 
     const instance = new Razorpay({ key_id: keyId, key_secret: keySecret });
@@ -151,6 +232,17 @@ router.post('/', protect, async (req, res) => {
       amount:   amountPaise,
       currency: 'INR',
       receipt:  `zerowait_${Date.now()}`,
+    });
+
+    await RazorpayPaymentRecord.create({
+      orderId: order.id,
+      userId: req.user.id,
+      restaurantId,
+      kind: 'advance',
+      expectedAmountPaise: amountPaise,
+      currency: 'INR',
+      itemFingerprint: JSON.stringify(items || []).slice(0, 500),
+      status: 'created',
     });
 
     return res.json({
