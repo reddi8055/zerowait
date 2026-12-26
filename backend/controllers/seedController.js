@@ -9,9 +9,15 @@ import { hashPassword } from '../utils/auth.js';
  * Runs the development seed routine (wipes and populates sample data).
  * Extracted so both the admin HTTP endpoint and CLI seed script share one source of truth.
  */
-export async function runSeed() {
+export async function runSeed({ confirmation } = {}) {
   if (process.env.NODE_ENV === 'production') {
     throw new Error('Database seeding is disabled in production.');
+  }
+  if (process.env.ALLOW_DESTRUCTIVE_SEED !== 'true') {
+    throw new Error('Destructive seeding is disabled. Set ALLOW_DESTRUCTIVE_SEED=true explicitly.');
+  }
+  if (confirmation !== 'WIPE_DATABASE') {
+    throw new Error('Destructive seeding requires explicit confirmation: WIPE_DATABASE.');
   }
 
   // 1. Wipe everything
@@ -113,8 +119,16 @@ export const seedDatabase = async (req, res) => {
     if (process.env.NODE_ENV === 'production') {
       return res.status(403).json({ error: 'Database seeding is disabled in production.' });
     }
+    if (process.env.ALLOW_DESTRUCTIVE_SEED !== 'true') {
+      return res.status(403).json({ error: 'Destructive seeding is not explicitly enabled.' });
+    }
+    if (req.body?.confirm !== 'WIPE_DATABASE') {
+      return res.status(400).json({
+        error: 'Destructive seeding requires confirm: "WIPE_DATABASE".',
+      });
+    }
 
-    const summary = await runSeed();
+    const summary = await runSeed({ confirmation: req.body.confirm });
 
     res.json({
       success: true,

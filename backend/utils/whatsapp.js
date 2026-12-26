@@ -199,12 +199,13 @@ export async function sendWhatsAppConfirmation(phoneNumber, textBody, meta = {})
       bookingId:      meta.bookingId      || 'N/A',
     });
     console.log('[WhatsApp] ─────────────────────────────────────────\n');
-    return;
+    return { ok: false, status: 'unavailable', reason: 'WhatsApp session not active.' };
   }
 
   try {
     await whatsappClient.sendMessage(chatId, textBody);
     console.log(`[WhatsApp] ✅ Message delivered to ${chatId}`);
+    return { ok: true, status: 'sent', reason: '' };
   } catch (err) {
     console.error(`[WhatsApp] ❌ Failed to send to ${chatId}:`, err.message);
     // Print simulator as fallback even when send fails
@@ -214,6 +215,7 @@ export async function sendWhatsAppConfirmation(phoneNumber, textBody, meta = {})
       customerPhone:  phoneNumber,
       bookingId:      meta.bookingId      || 'N/A',
     });
+    return { ok: false, status: 'failed', reason: err.message };
   }
   console.log('[WhatsApp] ─────────────────────────────────────────\n');
 }

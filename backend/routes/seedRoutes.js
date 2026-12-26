@@ -6,6 +6,5 @@ const router = express.Router();
 
 // Admin-only seeding (blocked in production inside controller)
 router.post('/', protect, authorize('admin'), seedDatabase);
-router.get('/', protect, authorize('admin'), seedDatabase);
 
 export default router;

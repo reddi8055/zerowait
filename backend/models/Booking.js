@@ -57,11 +57,13 @@ const BookingSchema = new mongoose.Schema(
       enum: ['none', 'demo', 'razorpay', 'cash_counter'],
       default: 'none',
     },
+    remainingPaymentOrderId: { type: String, default: '' },
     remainingPaymentId: { type: String, default: '' },
     remainingPaidAt: { type: Date, default: null },
     items: [OrderItemSchema],
     isReviewed: { type: Boolean, default: false },
     razorpayPaymentId: { type: String },
+    razorpayOrderId: { type: String, default: '' },
 
     // ── Smart Advance Kitchen Preparation & Scheduling ────────────────────
     kitchenStatus: {
@@ -69,7 +71,7 @@ const BookingSchema = new mongoose.Schema(
       enum: ['not_applicable', 'scheduled', 'preparing', 'ready', 'served', 'cancelled', 'on_hold', 'pending'],
       default: 'scheduled',
     },
-    kitchenReleased: { type: Boolean, default: true },
+    kitchenReleased: { type: Boolean, default: false },
     kitchenReleasedAt: { type: Date, default: null },
     confirmedAt: { type: Date, default: null },
     preparationStartedAt: { type: Date, default: null },
@@ -87,6 +89,9 @@ const BookingSchema = new mongoose.Schema(
       enum: ['not_checked_in', 'checked_in'],
       default: 'not_checked_in',
     },
+    checkInAt: { type: Date, default: null },
+    checkInTableId: { type: mongoose.Schema.Types.ObjectId, ref: 'Table', default: null },
+    checkInVerifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     emailNotificationStatus: {
       type: String,
       enum: ['pending', 'accepted', 'failed', 'skipped'],

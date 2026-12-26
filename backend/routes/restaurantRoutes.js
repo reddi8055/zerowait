@@ -14,6 +14,7 @@ import {
   changePassword,
   addReview,
   getMyTables,
+  getMyTableQR,
   updateMyTable,
   updateMyTableStatus,
 } from '../controllers/restaurantController.js';
@@ -38,6 +39,7 @@ router.delete('/mine/cover', protect, authorize('restaurant'), deleteRestaurantC
 router.patch('/mine/logo', protect, authorize('restaurant'), uploadSingleImage('image'), uploadRestaurantLogo);
 router.delete('/mine/logo', protect, authorize('restaurant'), deleteRestaurantLogo);
 router.get('/mine/tables', protect, authorize('restaurant'), getMyTables);
+router.get('/mine/tables/:tableId/qr', protect, authorize('restaurant'), getMyTableQR);
 router.patch('/mine/tables/:tableId/status', protect, authorize('restaurant'), updateMyTableStatus);
 router.patch('/mine/tables/:tableId', protect, authorize('restaurant'), updateMyTable);
 router.post('/change-password', protect, changePassword);

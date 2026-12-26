@@ -5,8 +5,13 @@ import cookieParser from 'cookie-parser';
 import path from 'path';
 import connectDB from './config/db.js';
 import { initWhatsApp } from './utils/whatsapp.js';
+import helmet from 'helmet';
+import { rateLimit } from 'express-rate-limit';
+import { validateStartupSecrets } from './utils/securityConfig.js';
 
 dotenv.config();
+
+validateStartupSecrets();
 
 // ── Global safety net: prevent Puppeteer/WhatsApp errors from killing the process ──
 process.on('unhandledRejection', (reason, promise) => {
@@ -44,6 +49,10 @@ process.on('uncaughtException', (err) => {
 });
 
 const app = express();
+
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+}));
 
 // Connect Database
 connectDB();

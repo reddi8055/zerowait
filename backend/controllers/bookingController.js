@@ -1,10 +1,16 @@
-import crypto from 'crypto';
 import mongoose from 'mongoose';
 import Booking from '../models/Booking.js';
 import Restaurant from '../models/Restaurant.js';
 import Table from '../models/Table.js';
 import User from '../models/User.js';
+import RazorpayPaymentRecord from '../models/RazorpayPaymentRecord.js';
 import { validateAndCalculateBookingPricing, roundCurrency } from '../utils/pricing.js';
+import { isDemoPaymentsAllowed } from '../utils/securityConfig.js';
+import {
+  isVerifiedRazorpayOrder,
+  isVerifiedRazorpayPayment,
+  verifyRazorpaySignature,
+} from '../utils/razorpayVerification.js';
 import { normalizeAndValidatePhone, maskPhone } from '../utils/phone.js';
 import {
   sanitizeSpecialInstructions,
@@ -13,7 +19,12 @@ import {
 } from '../utils/scheduling.js';
 import {
   createCheckInToken,
+  createTableCheckInToken,
+  parseQrPayload,
+  parseTableQrPayload,
+  verifyCheckInToken,
   computeCheckInExpiry,
+  isCheckInExpired,
   generateBookingQRCode,
 } from '../utils/qr.js';
 import {
@@ -27,6 +38,131 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_QR_RESENDS = 5;
 const RESEND_COOLDOWN_MS = 30 * 1000;
 const LOCK_LEASE_MS = 5000;
+
+async function verifyRazorpayProof({
+  userId,
+  restaurantId,
+  bookingId = null,
+  kind,
+  expectedAmountPaise,
+  razorpayOrderId,
+  razorpayPaymentId,
+  razorpaySignature,
+}) {
+  if (!razorpayOrderId || !razorpayPaymentId || !razorpaySignature) {
+    const err = new Error('Valid Razorpay payment verification is required.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const record = await RazorpayPaymentRecord.findOne({
+    orderId: razorpayOrderId,
+    status: 'created',
+  });
+  if (!record) {
+    const err = new Error('Razorpay order is invalid or has already been consumed.');
+    err.statusCode = 409;
+    throw err;
+  }
+  if (record.userId.toString() !== userId.toString()) {
+    const err = new Error('Razorpay payment does not belong to this customer.');
+    err.statusCode = 403;
+    throw err;
+  }
+  if (record.restaurantId.toString() !== restaurantId.toString()) {
+    const err = new Error('Razorpay payment belongs to a different restaurant.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (record.kind !== kind || record.expectedAmountPaise !== expectedAmountPaise) {
+    const err = new Error('Razorpay payment amount or type mismatch.');
+    err.statusCode = 400;
+    throw err;
+  }
+  if (kind === 'remaining' && (!bookingId || record.bookingId?.toString() !== bookingId.toString())) {
+    const err = new Error('Razorpay payment does not belong to this booking.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const secret = process.env.RAZORPAY_KEY_SECRET;
+  if (!secret) {
+    const err = new Error('Razorpay is not configured.');
+    err.statusCode = 503;
+    throw err;
+  }
+  if (!verifyRazorpaySignature(secret, razorpayOrderId, razorpayPaymentId, razorpaySignature)) {
+    const err = new Error('Invalid payment signature.');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  try {
+    const mod = await import('razorpay');
+    const Razorpay = mod.default;
+    const instance = new Razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: secret,
+    });
+    const [order, payment] = await Promise.all([
+      instance.orders.fetch(razorpayOrderId),
+      instance.payments.fetch(razorpayPaymentId),
+    ]);
+    if (!isVerifiedRazorpayOrder(order, razorpayOrderId, expectedAmountPaise)) {
+      const err = new Error('Razorpay order amount or currency mismatch.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!isVerifiedRazorpayPayment(
+      payment,
+      razorpayOrderId,
+      razorpayPaymentId,
+      expectedAmountPaise
+    )) {
+      const err = new Error('Razorpay payment is invalid, unmatched, or not successful.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const consumed = await RazorpayPaymentRecord.findOneAndUpdate(
+      { _id: record._id, status: 'created' },
+      {
+        $set: {
+          paymentId: razorpayPaymentId,
+          bookingId: bookingId || record.bookingId,
+          status: 'consumed',
+        },
+      },
+      { new: true }
+    );
+    if (!consumed) {
+      const err = new Error('Razorpay payment has already been confirmed.');
+      err.statusCode = 409;
+      throw err;
+    }
+  } catch (err) {
+    if (err.statusCode) throw err;
+    const wrapped = new Error('Razorpay could not verify this payment.');
+    wrapped.statusCode = 502;
+    throw wrapped;
+  }
+
+  return razorpayPaymentId;
+}
+
+async function restoreConsumedRazorpayOrder(orderId, paymentId, bookingId = null) {
+  try {
+    const restored = await RazorpayPaymentRecord.updateOne(
+      { orderId, paymentId, status: 'consumed', bookingId },
+      { $set: { status: 'created', paymentId: '' } }
+    );
+    if (restored.modifiedCount !== 1) {
+      console.error(`[Payment] Could not restore failed order ${orderId} for retry.`);
+    }
+  } catch (error) {
+    console.error(`[Payment] Failed to restore order ${orderId}:`, error);
+  }
+}
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -394,6 +530,8 @@ async function dispatchNotifications({
 // ─────────────────────────────────────────────────────────────────────────────
 export const createBooking = async (req, res) => {
   let lockedTableIds = [];
+  let verifiedRazorpayOrderId = '';
+  let bookingCreated = false;
 
   try {
     const authUser = await User.findById(req.user.id).select('-password').lean();
@@ -515,24 +653,18 @@ export const createBooking = async (req, res) => {
 
     if (pricing.advanceAmount > 0) {
       if (hasLiveRazorpay) {
-        if (
-          !razorpayPaymentId ||
-          String(razorpayPaymentId).startsWith('pay_demo_') ||
-          !razorpayOrderId ||
-          !razorpaySignature
-        ) {
-          return res.status(400).json({ error: 'Valid Razorpay payment verification is required.' });
-        }
-        const expected = crypto
-          .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-          .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-          .digest('hex');
-        if (expected !== razorpaySignature) {
-          return res.status(400).json({ error: 'Invalid payment signature.' });
-        }
         paymentMode = 'razorpay';
-        verifiedPaymentId = String(razorpayPaymentId);
       } else {
+        if (
+          !isDemoPaymentsAllowed()
+        ) {
+          return res.status(503).json({
+            error: 'Live payment credentials are required in production or demo payments are disabled.',
+          });
+        }
+        if (razorpayPaymentId && !String(razorpayPaymentId).startsWith('pay_demo_')) {
+          return res.status(400).json({ error: 'Invalid demo payment identifier.' });
+        }
         paymentMode = 'demo';
         verifiedPaymentId = razorpayPaymentId ? String(razorpayPaymentId) : `pay_demo_${Date.now()}`;
       }
@@ -566,6 +698,25 @@ export const createBooking = async (req, res) => {
         );
       } catch (err) {
         return res.status(err.statusCode || 409).json({ error: err.message });
+      }
+    }
+
+    if (paymentMode === 'razorpay') {
+      try {
+        verifiedPaymentId = await verifyRazorpayProof({
+          userId: req.user.id,
+          restaurantId,
+          kind: 'advance',
+          expectedAmountPaise: Math.round(pricing.advanceAmount * 100),
+          razorpayOrderId,
+          razorpayPaymentId,
+          razorpaySignature,
+        });
+        verifiedRazorpayOrderId = razorpayOrderId;
+      } catch (err) {
+        await releaseTableLocks(lockedTableIds);
+        lockedTableIds = [];
+        return res.status(err.statusCode || 400).json({ error: err.message });
       }
     }
 
@@ -611,13 +762,24 @@ export const createBooking = async (req, res) => {
       status:                'confirmed',
       confirmedAt:           createdNow,
       kitchenStatus:         hasFood ? 'scheduled' : 'not_applicable',
-      kitchenReleased:       hasFood,
-      kitchenReleasedAt:     hasFood ? createdNow : null,
+      kitchenReleased:       false,
+      kitchenReleasedAt:     null,
       razorpayPaymentId:     verifiedPaymentId,
       checkInNonce:          nonce,
       checkInTokenHash:      tokenHash,
       checkInExpiresAt,
     });
+    bookingCreated = true;
+
+    if (paymentMode === 'razorpay' && verifiedRazorpayOrderId) {
+      const paymentRecord = await RazorpayPaymentRecord.findOneAndUpdate(
+        { orderId: razorpayOrderId, status: 'consumed' },
+        { $set: { bookingId: booking._id, status: 'paid' } }
+      );
+      if (!paymentRecord) {
+        console.error(`[Payment] Verified order ${verifiedRazorpayOrderId} was not finalized for booking ${booking._id}.`);
+      }
+    }
 
     // Update near-term table operational status from available -> reserved without clobbering occupied tables
     const isImminent = schedule.reservationStart.getTime() <= Date.now() + 2 * 60 * 60 * 1000;
@@ -679,6 +841,9 @@ export const createBooking = async (req, res) => {
   } catch (error) {
     if (lockedTableIds.length > 0) {
       await releaseTableLocks(lockedTableIds).catch(() => {});
+    }
+    if (verifiedRazorpayOrderId && !bookingCreated) {
+      await restoreConsumedRazorpayOrder(verifiedRazorpayOrderId, verifiedPaymentId);
     }
     console.error('[Booking] ❌ createBooking error:', error);
     return res.status(500).json({ error: 'Failed to create booking. Please try again.' });
@@ -956,11 +1121,161 @@ export const getBookingPaymentSummary = async (req, res) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// @desc    Customer performs a secure, table-specific booking check-in
+// @route   POST /api/bookings/:bookingId/check-in
+// @access  Private (Booking Owner)
+export const checkInBooking = async (req, res) => {
+  try {
+    const { bookingId } = req.params;
+    const { bookingQrPayload, tableQrPayload } = req.body || {};
+
+    if (!mongoose.isValidObjectId(bookingId)) {
+      return res.status(400).json({ error: 'Invalid booking ID.' });
+    }
+
+    const booking = await Booking.findById(bookingId)
+      .select('+checkInNonce +checkInTokenHash')
+      .lean();
+    if (!booking) return res.status(404).json({ error: 'Booking not found.' });
+    if (booking.userId.toString() !== req.user.id) {
+      return res.status(403).json({ error: 'You are not authorized to check in this booking.' });
+    }
+    if (booking.checkInStatus === 'checked_in') {
+      return res.status(409).json({ error: 'This booking has already been checked in.' });
+    }
+    if (['cancelled', 'served', 'completed'].includes(booking.status)) {
+      return res.status(409).json({ error: `This booking is ${booking.status} and cannot be checked in.` });
+    }
+    if (booking.status !== 'confirmed') {
+      return res.status(409).json({ error: 'This booking is not in a confirmed state.' });
+    }
+    if (booking.paymentStatus === 'unpaid' || booking.status === 'pending') {
+      return res.status(409).json({ error: 'Advance payment must be confirmed before check-in.' });
+    }
+
+    if (!booking.checkInNonce || !booking.checkInTokenHash) {
+      return res.status(404).json({ error: 'This booking does not have an active check-in pass.' });
+    }
+    if (booking.checkInExpiresAt && isCheckInExpired(booking.checkInExpiresAt)) {
+      return res.status(410).json({ error: 'The booking check-in pass has expired.' });
+    }
+
+    const reservationStart = new Date(booking.reservationStart || booking.bookingTime || booking.createdAt);
+    const reservationEnd = new Date(booking.reservationEnd || (reservationStart.getTime() + 90 * 60 * 1000));
+    const now = Date.now();
+    if (now < reservationStart.getTime() - 60 * 60 * 1000) {
+      return res.status(409).json({ error: 'Check-in is not available yet.' });
+    }
+    if (now > reservationEnd.getTime() + 30 * 60 * 1000) {
+      return res.status(410).json({ error: 'The reservation check-in window has ended.' });
+    }
+
+    const bookingQr = parseQrPayload(bookingQrPayload);
+    if (
+      !bookingQr ||
+      bookingQr.bookingId !== bookingId.toLowerCase() ||
+      !verifyCheckInToken(bookingQr.rawToken, booking.checkInTokenHash)
+    ) {
+      return res.status(400).json({ error: 'Invalid booking QR token.' });
+    }
+
+    const tableQr = parseTableQrPayload(tableQrPayload);
+    if (!tableQr) {
+      return res.status(400).json({ error: 'Invalid table QR token.' });
+    }
+    if (tableQr.restaurantId !== booking.restaurantId.toString()) {
+      return res.status(400).json({ error: 'This table belongs to a different restaurant.' });
+    }
+    if (!Array.isArray(booking.tableIds) || !booking.tableIds.some((id) => id.toString() === tableQr.tableId)) {
+      return res.status(400).json({ error: 'This table is not assigned to the booking.' });
+    }
+
+    const table = await Table.findOne({
+      _id: tableQr.tableId,
+      restaurantId: booking.restaurantId,
+    })
+      .select('+checkInNonce +checkInTokenHash')
+      .lean();
+    if (!table) return res.status(404).json({ error: 'Assigned table not found.' });
+    if (!table.checkInTokenHash || !table.checkInNonce) {
+      return res.status(404).json({ error: 'This table does not have an active check-in QR.' });
+    }
+    if (!verifyCheckInToken(tableQr.rawToken, table.checkInTokenHash)) {
+      return res.status(400).json({ error: 'Invalid table QR token.' });
+    }
+
+    const nowDate = new Date();
+    const hasFood = Array.isArray(booking.items) && booking.items.length > 0;
+    const updated = await Booking.findOneAndUpdate(
+      {
+        _id: booking._id,
+        userId: req.user.id,
+        restaurantId: booking.restaurantId,
+        status: 'confirmed',
+        checkInStatus: { $ne: 'checked_in' },
+        tableIds: table._id,
+      },
+      {
+        $set: {
+          checkInStatus: 'checked_in',
+          checkInAt: nowDate,
+          checkInTableId: table._id,
+          checkInVerifiedBy: req.user.id,
+          kitchenReleased: hasFood,
+          kitchenReleasedAt: hasFood ? nowDate : null,
+        },
+      },
+      { new: true }
+    )
+      .populate('restaurantId', 'name')
+      .populate('tableIds', 'tableName seats operationalStatus')
+      .lean();
+
+    if (!updated) {
+      return res.status(409).json({ error: 'This booking has already been checked in or changed state.' });
+    }
+
+    await Table.updateOne(
+      { _id: table._id, restaurantId: booking.restaurantId },
+      {
+        $set: {
+          operationalStatus: 'occupied',
+          currentBookingId: booking._id,
+          statusUpdatedAt: nowDate,
+        },
+      }
+    );
+
+    return res.json({
+      success: true,
+      message: 'Check-in successful. The kitchen can now prepare this booking.',
+      bookingId: updated._id.toString(),
+      checkInStatus: updated.checkInStatus,
+      checkInAt: updated.checkInAt,
+      checkInTableId: table._id,
+      kitchenReleased: updated.kitchenReleased,
+      restaurant: updated.restaurantId,
+      table: {
+        _id: table._id,
+        tableName: table.tableName,
+        seats: table.seats,
+        operationalStatus: 'occupied',
+      },
+    });
+  } catch (error) {
+    console.error('[Booking] checkInBooking error:', error);
+    return res.status(500).json({ error: 'Failed to complete check-in.' });
+  }
+};
+
 // @desc    Customer pays remaining balance after food is served
 // @route   POST /api/bookings/:bookingId/pay-remaining
 // @access  Private (Booking Owner / User)
 // ─────────────────────────────────────────────────────────────────────────────
 export const payRemainingBalance = async (req, res) => {
+  let verifiedOrderId = '';
+  let verifiedPaymentId = '';
+  let paymentSettled = false;
   try {
     const { bookingId } = req.params;
     if (!mongoose.isValidObjectId(bookingId)) {
@@ -1002,37 +1317,52 @@ export const payRemainingBalance = async (req, res) => {
     let verifiedRemainingId = `pay_demo_rem_${Date.now()}`;
 
     if (hasLiveRazorpay) {
-      if (
-        !razorpayPaymentId ||
-        String(razorpayPaymentId).startsWith('pay_demo_') ||
-        !razorpayOrderId ||
-        !razorpaySignature
-      ) {
-        return res.status(400).json({ error: 'Valid Razorpay payment verification is required.' });
+      if (existing.remainingPaymentOrderId && existing.remainingPaymentOrderId !== razorpayOrderId) {
+        return res.status(409).json({ error: 'This is not the active remaining-payment order for this booking.' });
       }
-      const expected = crypto
-        .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
-        .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-        .digest('hex');
-      if (expected !== razorpaySignature) {
-        return res.status(400).json({ error: 'Invalid payment signature.' });
+      try {
+        verifiedRemainingId = await verifyRazorpayProof({
+          userId: req.user.id,
+          restaurantId: existing.restaurantId,
+          bookingId: existing._id,
+          kind: 'remaining',
+          expectedAmountPaise: Math.round(view.remainingAmount * 100),
+          razorpayOrderId,
+          razorpayPaymentId,
+          razorpaySignature,
+        });
+        verifiedOrderId = razorpayOrderId;
+        verifiedPaymentId = verifiedRemainingId;
+        remainingPaymentMode = 'razorpay';
+      } catch (err) {
+        return res.status(err.statusCode || 400).json({ error: err.message });
       }
-      remainingPaymentMode = 'razorpay';
-      verifiedRemainingId = String(razorpayPaymentId);
+    } else if (
+      !isDemoPaymentsAllowed()
+    ) {
+      return res.status(503).json({
+        error: 'Live payment credentials are required in production or demo payments are disabled.',
+      });
     }
 
     const now = new Date();
+    const settlementFilter = {
+      _id: existing._id,
+      userId: req.user.id,
+      status: 'served',
+      paymentStatus: { $in: ['partial', null] },
+    };
+    if (remainingPaymentMode === 'razorpay' && existing.remainingPaymentOrderId) {
+      settlementFilter.remainingPaymentOrderId = razorpayOrderId;
+    }
+
     const updated = await Booking.findOneAndUpdate(
-      {
-        _id: existing._id,
-        userId: req.user.id,
-        status: 'served',
-        paymentStatus: { $in: ['partial', null] },
-      },
+      settlementFilter,
       {
         $set: {
           paymentStatus: 'paid',
           remainingAmount: 0,
+          remainingPaymentOrderId: '',
           remainingPaymentMode,
           remainingPaymentId: verifiedRemainingId,
           remainingPaidAt: now,
@@ -1046,7 +1376,19 @@ export const payRemainingBalance = async (req, res) => {
       .lean();
 
     if (!updated) {
+      if (verifiedOrderId) {
+        await restoreConsumedRazorpayOrder(verifiedOrderId, verifiedPaymentId, existing._id);
+        verifiedOrderId = '';
+      }
       return res.status(409).json({ error: 'Remaining balance has already been paid.' });
+    }
+    paymentSettled = true;
+
+    if (remainingPaymentMode === 'razorpay' && razorpayOrderId) {
+      await RazorpayPaymentRecord.findOneAndUpdate(
+        { orderId: razorpayOrderId, status: 'consumed' },
+        { $set: { bookingId: existing._id, status: 'paid' } }
+      );
     }
 
     return res.json({
@@ -1057,6 +1399,9 @@ export const payRemainingBalance = async (req, res) => {
       booking: sanitizeOwnerBooking(updated),
     });
   } catch (error) {
+    if (verifiedOrderId && !paymentSettled) {
+      await restoreConsumedRazorpayOrder(verifiedOrderId, verifiedPaymentId, req.params.bookingId);
+    }
     console.error('[Payment] payRemainingBalance error:', error);
     return res.status(500).json({ error: 'Failed to process remaining payment.' });
   }
@@ -1165,6 +1510,8 @@ export const getKitchenQueue = async (req, res) => {
       status: { $in: ['confirmed', 'preparing', 'ready', 'served', 'completed'] },
       paymentStatus: { $ne: 'unpaid' },
       'items.0': { $exists: true },
+      checkInStatus: 'checked_in',
+      kitchenReleased: true,
     })
       .populate('tableIds', 'tableName seats operationalStatus')
       .sort({ recommendedPrepStartAt: 1, reservationStart: 1, createdAt: 1 })
@@ -1259,6 +1606,11 @@ export const updateBookingStatus = async (req, res) => {
       if (!view.hasFood) {
         return res.status(400).json({ error: 'Table-only reservations without food items cannot enter kitchen preparation.' });
       }
+      if (existing.checkInStatus !== 'checked_in' || existing.kitchenReleased !== true) {
+        return res.status(409).json({
+          error: 'Customer check-in is required before kitchen preparation can start.',
+        });
+      }
       if (existing.status !== 'confirmed') {
         return res.status(409).json({
           error: `Cannot start preparing from status "${existing.status}". Only scheduled confirmed orders can start preparation.`,
@@ -1276,6 +1628,11 @@ export const updateBookingStatus = async (req, res) => {
       if (!view.hasFood) {
         return res.status(400).json({ error: 'Table-only reservations cannot be marked Ready.' });
       }
+      if (existing.checkInStatus !== 'checked_in' || existing.kitchenReleased !== true) {
+        return res.status(409).json({
+          error: 'Customer check-in is required before the kitchen can mark food Ready.',
+        });
+      }
       if (existing.status !== 'preparing') {
         return res.status(409).json({
           error: 'Order must be in Preparing stage before it can be marked Ready.',
@@ -1288,6 +1645,11 @@ export const updateBookingStatus = async (req, res) => {
         readyAt: existing.readyAt || now,
       };
     } else if (status === 'served') {
+      if (view.hasFood && (existing.checkInStatus !== 'checked_in' || existing.kitchenReleased !== true)) {
+        return res.status(409).json({
+          error: 'Customer check-in is required before food can be marked Served.',
+        });
+      }
       if (view.hasFood && existing.status !== 'ready') {
         return res.status(409).json({
           error: 'Order must be marked Ready before it can be marked Served.',
