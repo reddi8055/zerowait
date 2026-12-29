@@ -132,7 +132,7 @@ function buildEmailHtml({
   <tr><td style="padding:28px 40px 8px;">
     <p style="margin:0;font-size:17px;color:#1e293b;">Hello <strong>${safeCustomer}</strong>,</p>
     <p style="margin:10px 0 0;font-size:15px;color:#64748b;line-height:1.65;">
-      Your ZeroWait table booking is confirmed.
+      ${safeRestaurant} has confirmed your reservation and assigned <strong>${safeTable}</strong> for your visit.
     </p>
   </td></tr>
 
@@ -193,12 +193,12 @@ function buildEmailHtml({
       style="background:#fff7ed;border:2px solid #fed7aa;border-radius:16px;">
       <tr><td style="padding:24px;text-align:center;">
         <p style="margin:0 0 8px;font-size:12px;font-weight:800;color:#9a3412;text-transform:uppercase;letter-spacing:1px;">
-          Booking Confirmation Reference Pass
+          Venue Check-In QR Pass · Assigned Table: ${safeTable}
         </p>
         <img src="cid:zerowait-checkin-qr" alt="ZeroWait Booking Reference QR" width="220" height="220"
           style="display:block;margin:12px auto;border-radius:12px;border:4px solid #ffffff;box-shadow:0 4px 12px rgba(0,0,0,0.08);" />
         <p style="margin:12px 0 0;font-size:13px;color:#7c2d12;line-height:1.55;font-weight:600;">
-          Your restaurant will prepare your pre-ordered food according to your reservation schedule, helping reduce your waiting time. Keep this optional reference handy when you arrive.
+          Present this QR code when you arrive at ${safeRestaurant}. Restaurant staff will scan it at the venue to check you in and send your pre-ordered food to the kitchen.
         </p>
       </td></tr>
     </table>
@@ -405,12 +405,27 @@ export async function sendStatusUpdateNotifications({
   notifyViaWhatsApp = true,
   notifyViaEmail = true,
   ownerPhone = '',
+  reason = '',
+  refundNote = '',
 }) {
   const statusMessages = {
+    accepted:
+      `✅ Your reservation at *${restaurantName}* has been accepted!\n\n` +
+      `📋 Booking: \`${bookingId}\`\n` +
+      `Your table is reserved and your food preparation is now scheduled. See you soon! 🍽️`,
+    rejected:
+      `❌ Your reservation request at *${restaurantName}* was declined.\n\n` +
+      `📋 Booking: \`${bookingId}\`` +
+      (reason ? `\n📝 Reason: ${reason}` : '') +
+      (refundNote ? `\n💳 Refund Status: ${refundNote}` : ''),
     preparing: `👨‍🍳 *${restaurantName}* is now preparing your order!\n\n📋 Booking: \`${bookingId}\`\nSit back and relax, your food is being freshly made! 🔥`,
     ready: `✅ Your order at *${restaurantName}* is READY!\n\n📋 Booking: \`${bookingId}\`\nPlease proceed to your table. Enjoy your meal! 🍽️`,
     served: `🎉 Thank you for dining at *${restaurantName}*!\n\n📋 Booking: \`${bookingId}\`\nWe hope you enjoyed your meal. See you again soon! ⭐`,
-    cancelled: `❌ Your booking at *${restaurantName}* has been cancelled.\n\n📋 Booking: \`${bookingId}\`\nWe're sorry for the inconvenience. Hope to see you soon!`,
+    cancelled:
+      `❌ Your booking at *${restaurantName}* has been cancelled.\n\n` +
+      `📋 Booking: \`${bookingId}\`` +
+      (reason ? `\n📝 Reason: ${reason}` : '') +
+      `\nWe're sorry for the inconvenience. Hope to see you soon!`,
   };
 
   const message = statusMessages[status];

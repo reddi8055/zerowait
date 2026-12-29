@@ -9,6 +9,41 @@ const ManagedImageSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const AdditionalChargeSchema = new mongoose.Schema(
+  {
+    name:    { type: String, required: true, trim: true, maxlength: 60 },
+    type:    { type: String, enum: ['fixed', 'percentage'], default: 'fixed' },
+    value:   { type: Number, required: true, min: 0 },
+    enabled: { type: Boolean, default: true },
+  },
+  { _id: false }
+);
+
+const BillingSettingsSchema = new mongoose.Schema(
+  {
+    gst: {
+      enabled:            { type: Boolean, default: false },
+      percentage:         { type: Number, default: 0, min: 0, max: 50 },
+      registrationNumber: { type: String, default: '', trim: true, maxlength: 30 },
+    },
+    serviceCharge: {
+      enabled: { type: Boolean, default: false },
+      type:    { type: String, enum: ['percentage', 'fixed'], default: 'percentage' },
+      value:   { type: Number, default: 0, min: 0 },
+    },
+    additionalCharges: { type: [AdditionalChargeSchema], default: [] },
+    tipping: {
+      enabled:              { type: Boolean, default: false },
+      suggestedPercentages: { type: [Number], default: [5, 10, 15] },
+    },
+    advancePayment: {
+      type:  { type: String, enum: ['percentage', 'fixed'], default: 'percentage' },
+      value: { type: Number, default: 30, min: 0, max: 100000 },
+    },
+  },
+  { _id: false }
+);
+
 const RestaurantSchema = new mongoose.Schema(
   {
     ownerId:        { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -36,6 +71,8 @@ const RestaurantSchema = new mongoose.Schema(
     // ─── Notification channel preferences ─────────────────────────
     notifyViaWhatsApp: { type: Boolean, default: true },
     notifyViaEmail:    { type: Boolean, default: true },
+    // ─── Configurable restaurant billing settings ──────────────────
+    billingSettings: { type: BillingSettingsSchema, default: () => ({}) },
     // ──────────────────────────────────────────────────────────────
     totalReviews:   { type: Number, default: 0 },
     reviews: [

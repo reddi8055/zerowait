@@ -13,22 +13,19 @@ import mongoose from 'mongoose';
 import { protect } from '../middleware/authMiddleware.js';
 import Restaurant from '../models/Restaurant.js';
 import Booking from '../models/Booking.js';
-import { validateAndCalculateBookingPricing, roundCurrency } from '../utils/pricing.js';
+import {
+  validateAndCalculateBookingPricing,
+  resolveBookingBillingSnapshot,
+  parseValidatedTip,
+  roundCurrency,
+} from '../utils/pricing.js';
 import RazorpayPaymentRecord from '../models/RazorpayPaymentRecord.js';
-import { rateLimit } from 'express-rate-limit';
 import { isDemoPaymentsAllowed } from '../utils/securityConfig.js';
+import { createPaymentLimiter } from '../utils/rateLimiters.js';
 
 const router = express.Router();
 
-const paymentLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000,
-  limit: 30,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  message: { error: 'Too many payment requests. Please try again later.' },
-});
-
-router.use(paymentLimiter);
+const paymentLimiter = createPaymentLimiter();
 
 /**
  * POST /api/create-order
@@ -37,9 +34,9 @@ router.use(paymentLimiter);
  *   B) Remaining balance order: { bookingId, payRemaining: true }
  * Derives amounts exclusively on the server from MongoDB.
  */
-router.post('/', protect, async (req, res) => {
+router.post('/', protect, paymentLimiter, async (req, res) => {
   try {
-    const { restaurantId, items, bookingId, payRemaining } = req.body;
+    const { restaurantId, items, bookingId, payRemaining, tipAmount, bookingTime } = req.body;
 
     if (payRemaining && bookingId) {
       if (!mongoose.isValidObjectId(bookingId)) {
@@ -50,12 +47,29 @@ router.post('/', protect, async (req, res) => {
       if (booking.userId.toString() !== req.user.id) {
         return res.status(403).json({ error: 'Not authorized to pay for this booking.' });
       }
+      if (booking.approvalStatus === 'rejected' || booking.status === 'cancelled') {
+        return res.status(409).json({ error: 'Cancelled or rejected bookings cannot be paid.' });
+      }
       if (booking.status !== 'served') {
         return res.status(409).json({ error: 'Remaining payment is available after food has been served.' });
       }
-      const remaining = roundCurrency(
-        booking.remainingAmount ?? Math.max(0, (booking.totalAmount || 0) - (booking.advanceAmount || 0))
+      const baseSnapshot = resolveBookingBillingSnapshot(booking);
+      const restaurantForBooking = await Restaurant.findById(booking.restaurantId).lean();
+      const tippingEnabled = Boolean(
+        baseSnapshot.tippingEnabled ?? baseSnapshot.billingSettingsSnapshot?.tipping?.enabled ?? restaurantForBooking?.billingSettings?.tipping?.enabled
       );
+      let resolvedTip = roundCurrency(booking.tipAmount ?? baseSnapshot.tipAmount ?? 0);
+      if (tipAmount !== undefined) {
+        try {
+          resolvedTip = parseValidatedTip(tipAmount, tippingEnabled);
+        } catch (err) {
+          return res.status(err.statusCode || 400).json({ error: err.message });
+        }
+      }
+      const currentTipInTotal = roundCurrency(booking.tipAmount ?? baseSnapshot.tipAmount ?? 0);
+      const totalWithTip = roundCurrency((baseSnapshot.totalAmount || 0) - currentTipInTotal + resolvedTip);
+      const settledSoFar = roundCurrency((booking.advanceAmount || 0) + (booking.finalCollectedAmount || 0));
+      const remaining = roundCurrency(Math.max(0, totalWithTip - settledSoFar));
       if (booking.paymentStatus === 'paid' || remaining <= 0) {
         return res.status(409).json({ error: 'Remaining balance has already been paid.' });
       }
@@ -76,6 +90,8 @@ router.post('/', protect, async (req, res) => {
           currency: 'INR',
           demoMode: true,
           remainingAmount: remaining,
+          tipAmount: resolvedTip,
+          totalAmount: totalWithTip,
         });
       }
 
@@ -87,17 +103,25 @@ router.post('/', protect, async (req, res) => {
           kind: 'remaining',
           status: { $in: ['created', 'consumed'] },
         }).lean();
-        if (activeRecord?.status === 'created') {
+        if (activeRecord?.status === 'created' && activeRecord.expectedAmountPaise === amountPaise) {
           return res.json({
             orderId: activeRecord.orderId,
             amount: activeRecord.expectedAmountPaise,
             currency: activeRecord.currency,
             demoMode: false,
             remainingAmount: remaining,
+            tipAmount: resolvedTip,
+            totalAmount: totalWithTip,
           });
         }
         if (activeRecord?.status === 'consumed') {
           return res.status(409).json({ error: 'A remaining payment is already being verified.' });
+        }
+        if (activeRecord?.status === 'created') {
+          await RazorpayPaymentRecord.updateOne(
+            { _id: activeRecord._id, status: 'created' },
+            { $set: { status: 'failed' } }
+          );
         }
         await Booking.updateOne(
           { _id: booking._id, remainingPaymentOrderId: booking.remainingPaymentOrderId },
@@ -184,7 +208,13 @@ router.post('/', protect, async (req, res) => {
 
     let pricing;
     try {
-      pricing = await validateAndCalculateBookingPricing(restaurantId, items);
+      pricing = await validateAndCalculateBookingPricing(
+        restaurantId,
+        items,
+        restaurant.billingSettings || {},
+        tipAmount ?? 0,
+        bookingTime || null
+      );
     } catch (err) {
       return res.status(err.statusCode || 400).json({ error: err.message });
     }
@@ -212,8 +242,13 @@ router.post('/', protect, async (req, res) => {
         pricing: {
           subtotal: pricing.subtotal,
           taxAmount: pricing.taxAmount,
+          serviceChargeAmount: pricing.serviceChargeAmount,
+          additionalChargesAmount: pricing.additionalChargesAmount,
+          tipAmount: pricing.tipAmount,
           totalAmount: pricing.totalAmount,
           advanceAmount: pricing.advanceAmount,
+          remainingAmount: pricing.remainingAmount,
+          billingSnapshot: pricing.snapshot,
         },
       });
     }
@@ -253,8 +288,13 @@ router.post('/', protect, async (req, res) => {
       pricing: {
         subtotal: pricing.subtotal,
         taxAmount: pricing.taxAmount,
+        serviceChargeAmount: pricing.serviceChargeAmount,
+        additionalChargesAmount: pricing.additionalChargesAmount,
+        tipAmount: pricing.tipAmount,
         totalAmount: pricing.totalAmount,
         advanceAmount: pricing.advanceAmount,
+        remainingAmount: pricing.remainingAmount,
+        billingSnapshot: pricing.snapshot,
       },
     });
   } catch (error) {
