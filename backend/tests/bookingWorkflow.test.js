@@ -177,8 +177,8 @@ test('successful table check-in releases kitchen once and omits QR hashes from r
   assert.equal(state.bookingUpdates(), 1);
 });
 
-test('restaurant kitchen cannot prepare before check-in and can prepare after release', async () => {
-  let booking = makeBooking();
+test('restaurant kitchen cannot prepare pending/rejected bookings and can prepare immediately after acceptance', async () => {
+  let booking = makeBooking({ approvalStatus: 'pending', kitchenReleased: false });
   const restaurant = {
     _id: ids.restaurant,
     name: 'Test Restaurant',
@@ -204,7 +204,14 @@ test('restaurant kitchen cannot prepare before check-in and can prepare after re
   assert.equal(res.statusCode, 409);
   assert.equal(updateCount, 0);
 
-  booking = makeBooking({ checkInStatus: 'checked_in', kitchenReleased: true });
+  booking = makeBooking({ approvalStatus: 'rejected', status: 'cancelled' });
+  res = response();
+  await updateBookingStatus(req, res);
+  assert.equal(res.statusCode, 409);
+  assert.equal(updateCount, 0);
+
+  // Accepted booking enters kitchen prep WITHOUT requiring QR check-in
+  booking = makeBooking({ approvalStatus: 'accepted', checkInStatus: 'not_checked_in', kitchenReleased: true });
   res = response();
   await updateBookingStatus(req, res);
   assert.equal(res.statusCode, 200);
@@ -212,23 +219,26 @@ test('restaurant kitchen cannot prepare before check-in and can prepare after re
   assert.equal(updateCount, 1);
 });
 
-test('restaurant kitchen queue excludes every booking without verified release', async () => {
+test('restaurant kitchen queue excludes pending/rejected bookings and includes accepted reservations without QR check-in', async () => {
   const restaurant = { _id: ids.restaurant };
   Restaurant.findOne = async () => restaurant;
+  const acceptedNoQr = makeBooking({ approvalStatus: 'accepted', checkInStatus: 'not_checked_in', kitchenReleased: true });
+  const pendingApproval = makeBooking({ _id: new mongoose.Types.ObjectId(), approvalStatus: 'pending', kitchenReleased: false });
   let filter;
   Booking.find = (queryValue) => {
     filter = queryValue;
-    return query([]);
+    return query([acceptedNoQr, pendingApproval]);
   };
   const res = response();
   await getKitchenQueue({ user: { id: ids.user.toString() } }, res);
 
   assert.equal(res.statusCode, 200);
-  assert.equal(filter.checkInStatus, 'checked_in');
-  assert.equal(filter.kitchenReleased, true);
+  assert.deepEqual(filter.approvalStatus, { $ne: 'rejected' });
+  assert.equal(res.body.length, 1);
+  assert.equal(res.body[0]._id.toString(), acceptedNoQr._id.toString());
 });
 
-test('new booking model defaults keep food unreleased before check-in', () => {
+test('new booking model defaults start pending approval with kitchen unreleased', () => {
   const booking = new Booking({
     userId: ids.user,
     restaurantId: ids.restaurant,
@@ -238,5 +248,6 @@ test('new booking model defaults keep food unreleased before check-in', () => {
     advanceAmount: 30,
   });
 
+  assert.equal(booking.approvalStatus, 'pending');
   assert.equal(booking.kitchenReleased, false);
 });
