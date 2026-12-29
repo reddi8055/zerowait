@@ -1,10 +1,13 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import {
   CheckCircle, Hash, Users, Calendar, ShoppingCart, CreditCard,
-  Store, QrCode, Download, RefreshCw, Mail, MessageCircle, Copy, Check
+  Store, QrCode, Download, RefreshCw, Mail, MessageCircle, Copy, Check, Clock, XCircle, Receipt
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { API } from '@/lib/api';
+import { formatRefundBadge } from '@/lib/billing';
+import DigitalReceiptModal from './DigitalReceiptModal';
+import LiveKitchenExperience from '@/components/kitchen/LiveKitchenExperience';
 
 function formatNotifLabel(channel, status) {
   if (channel === 'email') {
@@ -20,13 +23,60 @@ function formatNotifLabel(channel, status) {
 
 export default function BookingConfirmed({ booking, restaurant, guests, bookingTime, cart, menuItems, advancePaid, balanceDue }) {
   const bookingId = booking?.bookingId;
-  const savedBooking = booking?.booking || {};
+  const [liveBooking, setLiveBooking] = useState(booking?.booking || {});
   const [qrDataUrl, setQrDataUrl] = useState(booking?.qr?.qrDataUrl || '');
   const [qrPayload, setQrPayload] = useState(booking?.qr?.qrPayload || '');
   const [notifications, setNotifications] = useState(booking?.notifications || null);
   const [resending, setResending] = useState(false);
   const [resendMsg, setResendMsg] = useState('');
   const [copied, setCopied] = useState(false);
+  const [receiptOpen, setReceiptOpen] = useState(false);
+
+  const approvalStatus = liveBooking.approvalStatus || 'pending';
+  const isRejected = approvalStatus === 'rejected' || liveBooking.status === 'cancelled';
+  const isAccepted = approvalStatus === 'accepted';
+  const isTableConfirmed = isAccepted || liveBooking.tableConfirmationStatus === 'confirmed';
+
+  useEffect(() => {
+    const isTerminal = ['served', 'completed', 'cancelled'].includes(liveBooking.status) || isRejected;
+    if (!bookingId || isTerminal) return undefined;
+    let active = true;
+    const pollStatus = async () => {
+      try {
+        const res = await fetch(`${API}/api/bookings/${bookingId}/status`, { credentials: 'include' });
+        if (!res.ok || !active) return;
+        const d = await res.json();
+        if (!active) return;
+        setLiveBooking((prev) => ({ ...prev, ...d }));
+      } catch {
+        // retry silently on next poll interval
+      }
+    };
+    const initialTimer = setTimeout(pollStatus, 1500);
+    const interval = setInterval(pollStatus, approvalStatus === 'pending' ? 3000 : 10000);
+    return () => {
+      active = false;
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [bookingId, approvalStatus, liveBooking.status, isRejected]);
+
+  useEffect(() => {
+    if (!bookingId || !isTableConfirmed || qrDataUrl) return;
+    let active = true;
+    fetch(`${API}/api/bookings/${bookingId}/qr`, { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((qrData) => {
+        if (active && qrData?.qrDataUrl) {
+          setQrDataUrl(qrData.qrDataUrl);
+          setQrPayload(qrData.qrPayload || '');
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [bookingId, isTableConfirmed, qrDataUrl]);
+
+  const savedBooking = liveBooking;
 
   const handleDownloadQr = () => {
     if (!qrDataUrl) return;
@@ -92,48 +142,132 @@ export default function BookingConfirmed({ booking, restaurant, guests, bookingT
   const recipient = savedBooking.recipient || {};
   const bookingForLabel = savedBooking.bookingFor === 'guest' ? 'Someone Else' : 'Myself';
   const serverRemaining = savedBooking.remainingAmount ?? balanceDue ?? 0;
+  const assignedTableLabel =
+    savedBooking.tableDisplayLabel ||
+    (savedBooking?.assignedTables?.length > 0
+      ? savedBooking.assignedTables.map((t) => t.tableName || t).join(' + ')
+      : savedBooking?.tableIds?.length > 0
+      ? savedBooking.tableIds.map((t) => t.tableName || t).join(' + ')
+      : '');
+
+  const refundMeta = formatRefundBadge(savedBooking.refundStatus);
+  const fallbackFoodItems = Object.entries(cart || {})
+    .filter(([, q]) => q > 0)
+    .map(([id, quantity]) => {
+      const m = menuItems?.find((it) => it._id === id);
+      return { menuItemId: id, name: m?.name || 'Dish', quantity };
+    });
+  const effectiveItems = Array.isArray(savedBooking.items) && savedBooking.items.length > 0
+    ? savedBooking.items
+    : fallbackFoodItems;
+  const hasFood = effectiveItems.length > 0;
+  const liveExperienceOrder = hasFood
+    ? {
+        ...savedBooking,
+        _id: bookingId,
+        restaurantId: savedBooking.restaurantId || restaurant,
+        items: effectiveItems,
+        tableDisplayLabel: assignedTableLabel,
+      }
+    : null;
 
   return (
-    <div className="max-w-lg mx-auto animate-in fade-in zoom-in duration-500">
-      <div className="glass-card p-8 rounded-3xl text-center space-y-6 bg-gradient-to-br from-green-50 to-emerald-50 border border-green-100">
-        <CheckCircle className="mx-auto text-green-500" size={72} />
+    <div className={`${hasFood && !isRejected ? 'max-w-3xl' : 'max-w-lg'} mx-auto animate-in fade-in zoom-in duration-500 space-y-6`}>
+      {hasFood && !isRejected && bookingId && (
+        <LiveKitchenExperience order={liveExperienceOrder} compact />
+      )}
+      <div className={`glass-card p-8 rounded-3xl text-center space-y-6 border ${
+        isRejected
+          ? 'bg-gradient-to-br from-red-50 to-rose-50 border-red-200'
+          : isAccepted
+          ? 'bg-gradient-to-br from-green-50 to-emerald-50 border-green-100'
+          : 'bg-gradient-to-br from-amber-50 to-orange-50 border-orange-200'
+      }`}>
+        {isRejected ? (
+          <XCircle className="mx-auto text-red-500" size={72} />
+        ) : isAccepted ? (
+          <CheckCircle className="mx-auto text-green-500" size={72} />
+        ) : (
+          <Clock className="mx-auto text-orange-500 animate-pulse" size={72} />
+        )}
+
         <div>
-          <h2 className="text-3xl font-black text-green-700">Booking Confirmed! &#127881;</h2>
-          <p className="text-green-600 mt-1">
-            Your table at <strong>{restaurant?.name}</strong> is reserved.
-          </p>
-          <p className="text-xs font-medium text-green-800 bg-white/80 border border-green-200 rounded-xl p-3 mt-3">
-            Your restaurant will prepare your pre-ordered food according to your reservation schedule, helping reduce your waiting time.
-          </p>
+          {isRejected ? (
+            <>
+              <h2 className="text-3xl font-black text-red-700">Reservation Rejected</h2>
+              <p className="text-red-700 font-semibold text-sm mt-2">
+                {restaurant?.name} could not accept this request.
+              </p>
+              {savedBooking.rejectionReason && (
+                <div className="mt-3 p-3 rounded-xl bg-white border border-red-200 text-xs text-red-900">
+                  <strong>Reason:</strong> {savedBooking.rejectionReason}
+                </div>
+              )}
+              <div className="mt-2 inline-flex flex-col items-center gap-1">
+                <span className={`text-xs font-bold px-3 py-1 rounded-full border ${refundMeta.cls}`}>
+                  {refundMeta.label}
+                  {Number(savedBooking.refundAmount || 0) > 0 ? ` · ₹${Number(savedBooking.refundAmount).toFixed(2)}` : ''}
+                </span>
+                {savedBooking.refundNote && (
+                  <p className="text-[11px] text-red-800">{savedBooking.refundNote}</p>
+                )}
+              </div>
+            </>
+          ) : isAccepted ? (
+            <>
+              <h2 className="text-3xl font-black text-green-700">Reservation Accepted! &#127881;</h2>
+              <p className="text-green-700 font-bold text-lg mt-1">
+                Table: <span className="underline">{assignedTableLabel || 'Assigned Table'}</span>
+              </p>
+              <p className="text-green-700 text-sm mt-1">
+                {hasFood
+                  ? `Accepted by ${restaurant?.name}. Your pre-ordered food is scheduled for preparation ahead of your arrival.`
+                  : `Your table at ${restaurant?.name} is confirmed for your visit.`}
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="text-2xl sm:text-3xl font-black text-orange-800">
+                Pending Restaurant Approval
+              </h2>
+              <p className="text-orange-700 font-bold text-base mt-2">
+                Request received{assignedTableLabel ? ` · ${assignedTableLabel}` : ''}
+              </p>
+              <p className="text-xs font-medium text-orange-900 bg-white/85 border border-orange-200 rounded-xl p-3 mt-3 leading-relaxed">
+                Your reservation request has been sent to <strong>{restaurant?.name}</strong>. Food preparation will begin after the restaurant accepts your request.
+              </p>
+            </>
+          )}
         </div>
 
-        {/* Optional Booking Reference Pass */}
-        <div className="max-w-sm mx-auto bg-white rounded-2xl border border-orange-200 shadow-sm p-5 space-y-3">
-          <div className="flex items-center justify-center gap-2 text-orange-700 font-black text-xs uppercase tracking-widest">
-            <QrCode size={16} /> Optional Booking Reference Pass
-          </div>
+        {/* Optional Booking Reference Pass (non-blocking reference only when accepted) */}
+        {isAccepted && !isRejected ? (
+          <div className="max-w-sm mx-auto bg-white rounded-2xl border border-emerald-200 shadow-sm p-5 space-y-3">
+            <div className="flex items-center justify-center gap-2 text-emerald-700 font-black text-xs uppercase tracking-widest">
+              <QrCode size={16} /> Optional Booking Reference Pass
+            </div>
 
-          {qrDataUrl ? (
-            <img
-              src={qrDataUrl}
-              alt="ZeroWait Booking Reference"
-              className="w-40 h-40 mx-auto rounded-xl border border-gray-200 p-2 bg-white shadow-sm"
-            />
-          ) : (
-            <button
-              type="button"
-              onClick={handleLoadQrFallback}
-              className="px-4 py-2 text-xs font-bold bg-orange-100 text-orange-700 rounded-lg hover:bg-orange-200"
-            >
-              Load Reference Pass
-            </button>
-          )}
+            {qrDataUrl ? (
+              <img
+                src={qrDataUrl}
+                alt="ZeroWait Booking Reference QR"
+                className="w-36 h-36 mx-auto rounded-xl border border-gray-200 p-2 bg-white shadow-sm"
+              />
+            ) : (
+              <button
+                type="button"
+                onClick={handleLoadQrFallback}
+                className="px-4 py-2 text-xs font-bold bg-emerald-100 text-emerald-700 rounded-lg hover:bg-emerald-200"
+              >
+                Load Reference Pass
+              </button>
+            )}
 
-          <p className="text-xs text-gray-600 font-medium leading-relaxed">
-            {anyNotifFailed
-              ? 'Your booking is confirmed and awaiting your arrival. The kitchen is not released until table check-in. Some notifications could not be sent.'
-              : 'Confirmation details were sent or queued for the selected recipient. Scan the assigned table QR after arrival to release the kitchen.'}
-          </p>
+            <p className="text-xs text-gray-600 font-medium leading-relaxed">
+              {anyNotifFailed
+                ? `Optional reference pass for ${assignedTableLabel || 'your table'}. Your pre-ordered food is scheduled for preparation automatically upon acceptance.`
+                : `Confirmed with ${assignedTableLabel || 'your table'}. Optional reference pass for quick identification upon arrival.`}
+            </p>
 
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
             {qrDataUrl && (
@@ -190,6 +324,7 @@ export default function BookingConfirmed({ booking, restaurant, guests, bookingT
             </div>
           )}
         </div>
+        ) : null}
 
         {/* Booking Details Card */}
         <div className="max-w-sm mx-auto bg-white rounded-2xl border border-green-200 shadow-md overflow-hidden text-left">
@@ -241,12 +376,11 @@ export default function BookingConfirmed({ booking, restaurant, guests, bookingT
               <div>
                 <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">Guests &amp; Table</p>
                 <p className="text-sm font-semibold text-gray-800">
-                  {guests} {guests === 1 ? 'guest' : 'guests'}
-                  {savedBooking?.tableIds?.length > 0 && (
-                    <span className="text-gray-500">
-                      {' · '}
-                      {savedBooking.tableIds.map((t) => t.tableName || t).join(', ')}
-                    </span>
+                  {guests} {guests === 1 ? 'guest' : 'guests'} ·{' '}
+                  {isTableConfirmed ? (
+                    <span className="text-green-700 font-bold">{assignedTableLabel || 'Confirmed Table'}</span>
+                  ) : (
+                    <span className="text-orange-600 font-bold">Awaiting restaurant confirmation</span>
                   )}
                 </p>
               </div>
@@ -255,13 +389,22 @@ export default function BookingConfirmed({ booking, restaurant, guests, bookingT
             <div className="px-5 py-3 flex items-center justify-between">
               <div>
                 <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">Preparation Status</p>
-                <p className="text-sm font-semibold text-gray-800 capitalize">
-                  {savedBooking.status || 'confirmed'} ·{' '}
-                  <span className="text-blue-700">
-                    {savedBooking.kitchenStatus === 'not_applicable' ? 'Table Reservation' : 'Food Preparation Scheduled'}
-                  </span>
+                <p className="text-sm font-semibold text-gray-800">
+                  {isRejected ? (
+                    <span className="text-red-600">Cancelled / Rejected</span>
+                  ) : !isAccepted ? (
+                    <span className="text-orange-600">Pending Restaurant Approval (Kitchen on hold)</span>
+                  ) : savedBooking.kitchenStatus === 'not_applicable' ? (
+                    <span className="text-green-700">Table Reservation Accepted</span>
+                  ) : savedBooking.kitchenStatus === 'preparing' ? (
+                    <span className="text-amber-700">Kitchen Preparing Food</span>
+                  ) : savedBooking.kitchenStatus === 'ready' ? (
+                    <span className="text-orange-700">Food Ready to Serve</span>
+                  ) : (
+                    <span className="text-blue-700">Food Preparation Scheduled (Ahead of arrival)</span>
+                  )}
                 </p>
-                {savedBooking.recommendedPrepStartAt && savedBooking.kitchenStatus !== 'not_applicable' && (
+                {isAccepted && savedBooking.recommendedPrepStartAt && savedBooking.kitchenStatus !== 'not_applicable' && (
                   <p className="text-xs text-gray-500 mt-0.5">
                     Recommended Prep Start: {new Date(savedBooking.recommendedPrepStartAt).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}
                   </p>
@@ -334,6 +477,15 @@ export default function BookingConfirmed({ booking, restaurant, guests, bookingT
 
         {/* CTA Buttons */}
         <div className="flex flex-col sm:flex-row gap-3 justify-center pt-2">
+          {bookingId && (
+            <button
+              type="button"
+              onClick={() => setReceiptOpen(true)}
+              className="inline-flex items-center justify-center gap-1.5 px-5 py-3 bg-white text-slate-800 border border-slate-300 rounded-xl font-bold hover:bg-slate-50 transition-all text-sm"
+            >
+              <Receipt size={16} className="text-primary" /> View / PDF Receipt
+            </button>
+          )}
           <Link
             to="/my-orders"
             className="px-6 py-3 bg-primary text-white rounded-xl font-bold hover:bg-primary/90 transition-all hover:scale-105 shadow-md text-sm"
@@ -348,6 +500,12 @@ export default function BookingConfirmed({ booking, restaurant, guests, bookingT
           </Link>
         </div>
       </div>
+
+      <DigitalReceiptModal
+        isOpen={receiptOpen}
+        bookingId={bookingId}
+        onClose={() => setReceiptOpen(false)}
+      />
     </div>
   );
 }

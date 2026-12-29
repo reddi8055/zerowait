@@ -2,12 +2,16 @@ import { useState, useEffect, useRef } from 'react';
 import {
   Clock, MapPin, CheckCircle, Store, Plus, Minus,
   ShoppingCart, Mail, Phone, User, Calendar, Hash,
-  TimerIcon, Utensils, QrCode, Download, UserCheck, UserPlus
+  TimerIcon, Utensils, QrCode, Download, UserCheck, UserPlus, XCircle, Receipt, Heart
 } from 'lucide-react';
 import { useParams, Link } from 'react-router-dom';
 import { MenuItemCard } from '@/components/ui/menu-item-card';
 import { API } from '@/lib/api';
 import { COUNTRY_CODES, normalizeAndValidatePhone } from '@/lib/phone';
+import { computeBillingPreview, formatRefundBadge, roundCurrency } from '@/lib/billing';
+import { evaluateMenuItemAvailability } from '@/lib/menuAvailability';
+import DigitalReceiptModal from '@/components/booking/DigitalReceiptModal';
+import LiveKitchenExperience from '@/components/kitchen/LiveKitchenExperience';
 import {
   DEFAULT_RESTAURANT_COVER,
   getDefaultFoodImage,
@@ -57,7 +61,6 @@ export default function RestaurantDetails() {
   const [error, setError] = useState('');
 
   // Booking choices
-  const [selectedSeats, setSelectedSeats] = useState([]);
   const [cart, setCart] = useState({});
 
   // Self vs Guest booking mode
@@ -74,6 +77,8 @@ export default function RestaurantDetails() {
   const [customerPhone, setCustomerPhone] = useState('');
   const [bookingTime,   setBookingTime]   = useState('');
   const [numberOfPeople, setNumberOfPeople] = useState(1);
+  const [tipAmount, setTipAmount] = useState(0);
+  const [customTipInput, setCustomTipInput] = useState('');
   const [specialInstructions, setSpecialInstructions] = useState('');
 
   // UI state
@@ -83,7 +88,8 @@ export default function RestaurantDetails() {
   const submittingRef = useRef(false);
 
   // Booking result state
-  const [bookingResult, setBookingResult] = useState(null); // { bookingId, waitingTimeStatus, totalPrice, advanceAmount }
+  const [bookingResult, setBookingResult] = useState(null);
+  const [receiptOpen, setReceiptOpen] = useState(false);
 
   const refreshRestaurant = async (customTime = bookingTime) => {
     try {
@@ -157,23 +163,63 @@ export default function RestaurantDetails() {
     return { ...p, [id]: p[id] - 1 };
   });
 
-  const totalSelectedSeats = selectedSeats.length;
-  const isCapacityExceeded = numberOfPeople > totalSelectedSeats;
-  
-  const toggleSeatSelection = (tableId, seatIndex) => {
-    const seatId = `${tableId}-${seatIndex}`;
-    setSelectedSeats(prev => {
-      if (prev.includes(seatId)) {
-        return prev.filter(id => id !== seatId);
-      } else {
-        if (prev.length >= numberOfPeople) {
-          alert(`You can only select ${numberOfPeople} seats. Unselect a seat first.`);
-          return prev;
-        }
-        return [...prev, seatId];
+  const tablesList = data?.tables || [];
+  const freeTablesList = tablesList.filter((t) => t.isAvailable);
+  const freeSlotSeats = freeTablesList.reduce((sum, t) => sum + Number(t.seats || 0), 0);
+  const hasSlotCapacity = tablesList.length > 0 && freeSlotSeats >= numberOfPeople;
+  const isCapacityExceeded = !hasSlotCapacity;
+
+  useEffect(() => {
+    const activeBookingId = bookingResult?.bookingId;
+    const approvalStatus = bookingResult?.approvalStatus || 'pending';
+    if (!activeBookingId || approvalStatus !== 'pending') return undefined;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await fetch(`${API}/api/bookings/${activeBookingId}/status`, { credentials: 'include' });
+        if (!res.ok || !active) return;
+        const d = await res.json();
+        if (!active) return;
+        setBookingResult((prev) => (prev ? {
+          ...prev,
+          approvalStatus: d.approvalStatus || prev.approvalStatus,
+          rejectionReason: d.rejectionReason || '',
+          refundStatus: d.refundStatus || 'not_required',
+          refundAmount: d.refundAmount || 0,
+          refundNote: d.refundNote || '',
+          tableConfirmationStatus: d.tableConfirmationStatus || prev.tableConfirmationStatus,
+          tableDisplayLabel: d.tableDisplayLabel || prev.tableDisplayLabel,
+          tables: d.assignedTables || d.tables || prev.tables,
+        } : prev));
+      } catch {
+        // retry silently on next interval
       }
-    });
-  };
+    };
+    const init = setTimeout(poll, 1500);
+    const interval = setInterval(poll, 3000);
+    return () => {
+      active = false;
+      clearTimeout(init);
+      clearInterval(interval);
+    };
+  }, [bookingResult?.bookingId, bookingResult?.approvalStatus]);
+
+  useEffect(() => {
+    const activeBookingId = bookingResult?.bookingId;
+    const confirmed = bookingResult?.tableConfirmationStatus === 'confirmed';
+    const hasQrUrl = Boolean(bookingResult?.qr?.qrDataUrl);
+    if (!activeBookingId || !confirmed || hasQrUrl) return;
+    let active = true;
+    fetch(`${API}/api/bookings/${activeBookingId}/qr`, { credentials: 'include' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((qrData) => {
+        if (active && qrData?.qrDataUrl) {
+          setBookingResult((prev) => (prev ? { ...prev, qr: qrData } : prev));
+        }
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [bookingResult?.bookingId, bookingResult?.tableConfirmationStatus, bookingResult?.qr?.qrDataUrl]);
 
   const validate = () => {
     const errs = {};
@@ -191,12 +237,8 @@ export default function RestaurantDetails() {
   const handleBookTable = async () => {
     if (submittingRef.current || bookingLoading) return;
     setBookingError('');
-    if (selectedSeats.length === 0) {
-      setBookingError('Please select at least one seat.');
-      return;
-    }
-    if (isCapacityExceeded) {
-      setBookingError(`Not enough seats selected for ${numberOfPeople} people. Please select more tables.`);
+    if (!hasSlotCapacity) {
+      setBookingError(`Only ${freeSlotSeats} seat(s) are currently available for this slot. Please adjust party size or time.`);
       return;
     }
 
@@ -224,12 +266,12 @@ export default function RestaurantDetails() {
 
     const payload = {
       restaurantId,
-      tableIds:            [...new Set(selectedSeats.map(id => id.split('-')[0]))],
       bookingFor,
       city:                data?.restaurant?.city || '',
       bookingTime:         bookingTime ? new Date(bookingTime).toISOString() : new Date().toISOString(),
       specialInstructions: specialInstructions.trim().slice(0, 250),
       numberOfPeople,
+      tipAmount:           data?.restaurant?.billingSettings?.tipping?.enabled ? roundCurrency(tipAmount) : 0,
       items:               cartItems,
     };
 
@@ -260,9 +302,8 @@ export default function RestaurantDetails() {
           throw new Error('Please log in as a customer to confirm your booking.');
         }
         if (res.status === 409) {
-          setSelectedSeats([]);
           await refreshRestaurant();
-          throw new Error(responseData.error || 'This table is no longer available. Please select another table.');
+          throw new Error(responseData.error || 'Seating capacity is no longer available for this slot. Please try another time.');
         }
         if (res.status >= 500) {
           throw new Error('Server error while confirming booking. Please try again.');
@@ -272,15 +313,30 @@ export default function RestaurantDetails() {
 
       const savedBooking = responseData.booking || {};
       setBookingResult({
-        bookingId:         responseData.bookingId,
-        waitingTimeStatus: responseData.waitingTimeStatus,
-        totalPrice:        savedBooking.totalAmount ?? 0,
-        advanceAmount:     savedBooking.advanceAmount ?? 0,
-        bookingFor:        savedBooking.bookingFor || bookingFor,
-        recipient:         savedBooking.recipient || { name: customerName },
-        tables:            savedBooking.tableIds || [],
-        qr:                responseData.qr || null,
-        notifications:     responseData.notifications || null,
+        bookingId:               responseData.bookingId,
+        approvalStatus:          savedBooking.approvalStatus || responseData.approvalStatus || 'pending',
+        rejectionReason:         savedBooking.rejectionReason || '',
+        refundStatus:            savedBooking.refundStatus || 'not_required',
+        refundAmount:            savedBooking.refundAmount || 0,
+        refundNote:              savedBooking.refundNote || '',
+        waitingTimeStatus:       responseData.waitingTimeStatus,
+        tableConfirmationStatus: savedBooking.tableConfirmationStatus || responseData.tableConfirmationStatus || 'awaiting_confirmation',
+        tableDisplayLabel:       savedBooking.tableDisplayLabel || '',
+        totalPrice:              savedBooking.totalAmount ?? 0,
+        advanceAmount:           savedBooking.advanceAmount ?? 0,
+        bookingFor:              savedBooking.bookingFor || bookingFor,
+        recipient:               savedBooking.recipient || { name: customerName },
+        tables:                  savedBooking.assignedTables || savedBooking.tableIds || [],
+        items:                   savedBooking.items || cartItems.map(({ menuItemId, quantity }) => {
+          const matched = data?.menuItems?.find((m) => m._id === menuItemId);
+          return { menuItemId, quantity, name: matched?.name || 'Dish' };
+        }),
+        status:                  savedBooking.status || 'confirmed',
+        kitchenStatus:           savedBooking.kitchenStatus || 'on_hold',
+        preparation:             savedBooking.preparation || null,
+        serverTime:              savedBooking.serverTime || null,
+        qr:                      responseData.qr || null,
+        notifications:           responseData.notifications || null,
       });
     } catch (err) {
       setBookingError(err.message || 'Network error while confirming booking. Please try again.');
@@ -294,7 +350,7 @@ export default function RestaurantDetails() {
   if (error)   return <div className="min-h-screen flex items-center justify-center font-bold text-red-500">{error}</div>;
   if (!data)   return null;
 
-  const { restaurant, tables, menuItems } = data;
+  const { restaurant, menuItems } = data;
 
   let totalItems = 0;
   let totalPrice = 0;
@@ -303,6 +359,7 @@ export default function RestaurantDetails() {
     const item = menuItems.find(m => m._id === itemId);
     if (item) { totalItems += qty; totalPrice += qty * item.price; }
   });
+  const billPreview = computeBillingPreview(totalPrice, restaurant?.billingSettings, tipAmount);
 
   return (
     <div className="min-h-screen bg-transparent flex flex-col pt-[104px]">
@@ -354,46 +411,110 @@ export default function RestaurantDetails() {
           </div>
         </div>
 
-        {/* ── SUCCESS SCREEN ── */}
-        {bookingResult ? (
-          <div className="glass-card p-10 rounded-3xl text-center space-y-6 bg-gradient-to-br from-green-50 to-emerald-50 border border-green-100 animate-in fade-in zoom-in duration-500">
-            <CheckCircle className="mx-auto text-green-500" size={72} />
+        {/* ── APPROVAL / CONFIRMATION / REJECTION SCREEN ── */}
+        {bookingResult ? (() => {
+          const approvalStatus = bookingResult.approvalStatus || 'pending';
+          const isRejected = approvalStatus === 'rejected';
+          const isAccepted = approvalStatus === 'accepted';
+          const tableLabel = bookingResult.tableDisplayLabel || (bookingResult.tables || []).map((t) => t.tableName || t).join(' + ');
+          const refundMeta = formatRefundBadge(bookingResult.refundStatus);
+          return (
+          <div className={`glass-card p-10 rounded-3xl text-center space-y-6 border animate-in fade-in zoom-in duration-500 ${
+            isRejected
+              ? 'bg-gradient-to-br from-red-50 to-rose-50 border-red-200'
+              : isAccepted
+              ? 'bg-gradient-to-br from-green-50 to-emerald-50 border-green-100'
+              : 'bg-gradient-to-br from-amber-50 to-orange-50 border-orange-200'
+          }`}>
+            {isRejected ? (
+              <XCircle className="mx-auto text-red-500" size={72} />
+            ) : isAccepted ? (
+              <CheckCircle className="mx-auto text-green-500" size={72} />
+            ) : (
+              <Clock className="mx-auto text-orange-500 animate-pulse" size={72} />
+            )}
             <div>
-              <h2 className="text-4xl font-black text-green-700">Booking Confirmed! 🎉</h2>
-              <p className="text-green-600 text-lg mt-2">
-                Your table at <strong>{restaurant.name}</strong> is all set.
-              </p>
-              <p className="text-sm font-medium text-green-800 bg-white/80 border border-green-200 rounded-xl p-3 mt-3 max-w-md mx-auto">
-                Your restaurant will prepare your pre-ordered food according to your reservation schedule, helping reduce your waiting time.
-              </p>
-              {(customerEmail || customerPhone) && (
-                <p className="text-green-500 text-sm mt-1">
-                  Confirmation sent to recipient.
-                </p>
+              {isRejected ? (
+                <>
+                  <h2 className="text-4xl font-black text-red-700">Reservation Rejected</h2>
+                  {bookingResult.rejectionReason && (
+                    <p className="text-sm font-semibold text-red-800 bg-white border border-red-200 rounded-xl p-3 mt-3 max-w-md mx-auto">
+                      Reason: {bookingResult.rejectionReason}
+                    </p>
+                  )}
+                  <div className="mt-3">
+                    <span className={`inline-block text-xs font-bold px-3 py-1 rounded-full border ${refundMeta.cls}`}>
+                      {refundMeta.label}
+                      {Number(bookingResult.refundAmount || 0) > 0 ? ` · ₹${Number(bookingResult.refundAmount).toFixed(2)}` : ''}
+                    </span>
+                    {bookingResult.refundNote && (
+                      <p className="text-xs text-red-800 mt-1">{bookingResult.refundNote}</p>
+                    )}
+                  </div>
+                </>
+              ) : isAccepted ? (
+                <>
+                  <h2 className="text-4xl font-black text-green-700">Reservation Accepted! 🎉</h2>
+                  <p className="text-green-700 font-bold text-xl mt-2">
+                    Table: <span className="underline">{tableLabel || 'Confirmed Table'}</span>
+                  </p>
+                  <p className="text-green-700 text-sm mt-1">
+                    <strong>{restaurant.name}</strong> has accepted your request and scheduled your advance food preparation.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <h2 className="text-3xl sm:text-4xl font-black text-orange-800">Pending Restaurant Approval</h2>
+                  <p className="text-orange-700 text-lg font-bold mt-2">
+                    Waiting for {restaurant.name} to accept your request...
+                  </p>
+                  <p className="text-sm font-medium text-orange-900 bg-white/85 border border-orange-200 rounded-xl p-3 mt-3 max-w-md mx-auto leading-relaxed">
+                    Your reservation request has been sent to the restaurant. Food preparation will begin after the restaurant accepts your request.
+                  </p>
+                </>
               )}
             </div>
 
-            {/* Optional Booking Reference QR Code */}
-            {bookingResult.qr?.qrDataUrl && (
-              <div className="max-w-sm mx-auto bg-white rounded-2xl border border-orange-200 shadow-sm p-5 space-y-3">
-                <p className="text-xs font-black uppercase tracking-widest text-orange-700 flex items-center justify-center gap-1.5">
+            {isAccepted && !isRejected && bookingResult.qr?.qrDataUrl && (
+              <div className="max-w-sm mx-auto bg-white rounded-2xl border border-emerald-200 shadow-sm p-5 space-y-3">
+                <p className="text-xs font-black uppercase tracking-widest text-emerald-700 flex items-center justify-center gap-1.5">
                   <QrCode size={15} /> Optional Booking Reference Pass
                 </p>
                 <img
                   src={bookingResult.qr.qrDataUrl}
-                  alt="ZeroWait Booking Reference"
-                  className="w-40 h-40 mx-auto rounded-xl border border-gray-200 p-2 bg-white"
+                  alt="ZeroWait Reference Pass QR"
+                  className="w-36 h-36 mx-auto rounded-xl border border-gray-200 p-2 bg-white"
                 />
                 <p className="text-xs text-gray-600 font-medium">
-                  Your food preparation starts after you scan the table QR at the restaurant.
+                  Optional booking reference pass for quick identification upon arrival. Pre-ordered food prepares automatically per your schedule.
                 </p>
                 <a
                   href={bookingResult.qr.qrDataUrl}
                   download={`zerowait-reference-${bookingResult.bookingId}.png`}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-slate-900 text-white hover:bg-slate-800"
                 >
-                  <Download size={13} /> Download Reference
+                  <Download size={13} /> Download Reference Pass
                 </a>
+              </div>
+            )}
+
+            {Array.isArray(bookingResult.items) && bookingResult.items.length > 0 && !isRejected && bookingResult.bookingId && (
+              <div className="max-w-3xl mx-auto text-left">
+                <LiveKitchenExperience
+                  order={{
+                    _id: bookingResult.bookingId,
+                    restaurantId: restaurant,
+                    status: bookingResult.status,
+                    approvalStatus: bookingResult.approvalStatus,
+                    kitchenStatus: bookingResult.kitchenStatus,
+                    tableConfirmationStatus: bookingResult.tableConfirmationStatus,
+                    tableDisplayLabel: tableLabel,
+                    items: bookingResult.items,
+                    preparation: bookingResult.preparation,
+                    serverTime: bookingResult.serverTime,
+                  }}
+                  compact
+                />
               </div>
             )}
 
@@ -433,6 +554,15 @@ export default function RestaurantDetails() {
                     <p className="text-sm font-semibold text-gray-800">{restaurant.name}</p>
                   </div>
                 </div>
+                <div className="px-5 py-3 flex items-center gap-3">
+                  <Utensils size={16} className="text-gray-400 shrink-0" />
+                  <div>
+                    <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">Table Assignment</p>
+                    <p className={`text-sm font-bold ${isRejected ? 'text-red-600' : isAccepted ? 'text-green-700' : 'text-orange-600'}`}>
+                      {tableLabel || 'Awaiting table assignment from restaurant'}
+                    </p>
+                  </div>
+                </div>
                 {bookingTime && (
                   <div className="px-5 py-3 flex items-center gap-3">
                     <Calendar size={16} className="text-gray-400 shrink-0" />
@@ -456,7 +586,7 @@ export default function RestaurantDetails() {
                 <div className="px-5 py-3 flex items-center gap-3">
                   <ShoppingCart size={16} className="text-gray-400 shrink-0" />
                   <div>
-                    <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">Total (incl. 5% GST) / Advance</p>
+                    <p className="text-xs text-gray-400 uppercase font-bold tracking-wide">Total Bill / Advance Paid</p>
                     <p className="text-sm font-semibold text-gray-800">
                       ₹{Number(bookingResult.totalPrice || 0).toFixed(2)} (Advance: ₹{Number(bookingResult.advanceAmount || 0).toFixed(2)})
                     </p>
@@ -465,122 +595,146 @@ export default function RestaurantDetails() {
               </div>
             </div>
 
-            <button
-              onClick={() => { setBookingResult(null); setCart({}); setSelectedSeats([]); }}
-              className="mt-4 px-8 py-3 bg-primary text-white rounded-xl font-bold hover:bg-primary/90 transition-all hover:scale-105 shadow-md"
-            >
-              Make Another Booking
-            </button>
+            <div className="flex flex-wrap justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setReceiptOpen(true)}
+                className="mt-4 px-5 py-3 bg-white text-slate-800 border border-slate-300 rounded-xl font-bold hover:bg-slate-50 transition-all inline-flex items-center gap-2"
+              >
+                <Receipt size={16} className="text-primary" /> View / PDF Receipt
+              </button>
+              <Link
+                to="/my-orders"
+                className="mt-4 px-6 py-3 bg-slate-900 text-white rounded-xl font-bold hover:bg-slate-800 transition-all"
+              >
+                Track Live Order Status
+              </Link>
+              <button
+                onClick={() => { setBookingResult(null); setCart({}); setTipAmount(0); setCustomTipInput(''); }}
+                className="mt-4 px-8 py-3 bg-primary text-white rounded-xl font-bold hover:bg-primary/90 transition-all hover:scale-105 shadow-md"
+              >
+                Make Another Booking
+              </button>
+            </div>
+
+            <DigitalReceiptModal
+              isOpen={receiptOpen}
+              bookingId={bookingResult.bookingId}
+              onClose={() => setReceiptOpen(false)}
+            />
           </div>
-        ) : (
+          );
+        })() : (
           <div className="grid lg:grid-cols-3 gap-8">
 
             {/* Left Column: Tables + Menu */}
             <div className="lg:col-span-2 space-y-8">
 
-              {/* Step 1: Table Selection */}
+              {/* Step 1: Party Size & Time */}
               <div className="glass-card p-6 rounded-3xl">
-                <div className="flex items-center gap-2 mb-6">
-                  <div className="w-8 h-8 rounded-full bg-primary text-white flex items-center justify-center font-bold">1</div>
-                  <h2 className="text-2xl font-bold">Select Your Table</h2>
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-6">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-full bg-primary text-white flex items-center justify-center font-bold">1</div>
+                    <div>
+                      <h2 className="text-2xl font-bold">Party Size &amp; Reservation Time</h2>
+                      <p className="text-xs text-gray-500">Pick guests and reservation time. Your table(s) will be assigned by the restaurant upon approval.</p>
+                    </div>
+                  </div>
                 </div>
 
-                {/* ── BMS Style Number of People Selector ── */}
-                <div className="mb-8 bg-gray-50/50 p-4 rounded-2xl border border-gray-100">
-                  <p className="text-sm font-bold text-gray-800 mb-3 text-center">How many people?</p>
-                  <div className="flex flex-wrap justify-center gap-2">
-                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(num => (
-                      <button
-                        key={num}
-                        onClick={() => {
-                          setNumberOfPeople(num);
-                          if (selectedSeats.length > num) {
-                            setSelectedSeats(prev => prev.slice(0, num));
+                {/* Guest Count & Date/Time Selection */}
+                <div className="bg-gray-50/70 p-4 rounded-2xl border border-gray-200/80 space-y-4">
+                  <div>
+                    <p className="text-sm font-bold text-gray-800 mb-3 text-center">How many guests?</p>
+                    <div className="flex flex-wrap justify-center items-center gap-2">
+                      {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(num => (
+                        <button
+                          key={num}
+                          type="button"
+                          onClick={() => setNumberOfPeople(num)}
+                          className={`w-10 h-10 rounded-full font-bold text-sm transition-all duration-200 border-2 flex items-center justify-center
+                            ${numberOfPeople === num
+                              ? 'bg-primary border-primary text-white scale-105 shadow-sm'
+                              : 'bg-white border-gray-200 text-gray-600 hover:border-primary/40 hover:text-primary'}`}
+                        >
+                          {num}
+                        </button>
+                      ))}
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        aria-label="Custom number of guests"
+                        value={numberOfPeople}
+                        onChange={(e) => {
+                          const v = parseInt(e.target.value, 10);
+                          if (!Number.isNaN(v) && v >= 1) setNumberOfPeople(v);
+                        }}
+                        className="w-16 h-10 px-2 text-center rounded-xl border border-gray-200 bg-white text-sm font-bold text-gray-800"
+                        title="Custom guest count"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="max-w-sm mx-auto">
+                    <label htmlFor="bookingTimeSlot" className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1 text-center">
+                      Reservation Date &amp; Time (checks table capacity)
+                    </label>
+                    <div className="relative">
+                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">
+                        <Calendar size={15} />
+                      </span>
+                      <input
+                        id="bookingTimeSlot"
+                        type="datetime-local"
+                        value={bookingTime}
+                        onChange={e => {
+                          const nextTime = e.target.value;
+                          setBookingTime(nextTime);
+                          refreshRestaurant(nextTime);
+                          const nextRefDate = nextTime ? new Date(nextTime) : new Date();
+                          if (data?.menuItems?.length) {
+                            const orderableSet = new Set(
+                              data.menuItems
+                                .filter((m) => evaluateMenuItemAvailability(m, nextRefDate).isOrderable)
+                                .map((m) => m._id)
+                            );
+                            setCart((prev) => {
+                              const nextCart = {};
+                              Object.entries(prev).forEach(([id, q]) => {
+                                if (orderableSet.has(id) && q > 0) nextCart[id] = q;
+                              });
+                              return nextCart;
+                            });
                           }
                         }}
-                        className={`w-10 h-10 rounded-full font-bold text-sm transition-all duration-200 border-2 flex items-center justify-center
-                          ${numberOfPeople === num 
-                            ? 'bg-primary border-primary text-white scale-110 shadow-md shadow-orange-200' 
-                            : 'bg-white border-gray-200 text-gray-600 hover:border-primary/40 hover:text-primary'}`}
-                      >
-                        {num}
-                      </button>
-                    ))}
+                        className="w-full pl-9 pr-4 py-2 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-white"
+                      />
+                    </div>
                   </div>
-                  {isCapacityExceeded && selectedSeats.length > 0 && (
-                    <p className="text-center text-xs font-bold text-red-500 mt-3 bg-red-50 p-2 rounded-lg border border-red-100">
-                      You selected {numberOfPeople} people, but only picked {totalSelectedSeats} seats. Please select more seats!
+
+                  {tablesList.length === 0 ? (
+                    <p className="text-center text-xs font-semibold text-red-600 bg-red-50 p-2.5 rounded-xl border border-red-200">
+                      This restaurant has no tables configured for booking right now.
                     </p>
+                  ) : !hasSlotCapacity ? (
+                    <p className="text-center text-xs font-bold text-red-600 bg-red-50 p-2.5 rounded-xl border border-red-200">
+                      Only {freeSlotSeats} seat{freeSlotSeats === 1 ? '' : 's'} remain open for this time slot, which is less than {numberOfPeople} guest{numberOfPeople === 1 ? '' : 's'}.
+                    </p>
+                  ) : (
+                    <div className="pt-2 border-t border-gray-200">
+                      <p className="text-center text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 p-3 rounded-xl">
+                        Seating open for {numberOfPeople} guest{numberOfPeople === 1 ? '' : 's'} ({freeSlotSeats} seats available). The restaurant will assign your table(s) when accepting your pending order.
+                      </p>
+                    </div>
                   )}
                 </div>
-
-                {tables.length === 0 ? (
-                  <p className="text-gray-500 italic bg-gray-50 p-4 rounded-xl text-center">No tables available.</p>
-                ) : (
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-4">
-                    {tables.map(table => {
-                      const isTableSelected = selectedSeats.some(id => id.startsWith(table._id));
-                      return (
-                        <div
-                          key={table._id}
-                          className={`p-4 rounded-3xl border-2 transition-all flex flex-col items-center justify-center gap-2
-                            ${!table.isAvailable
-                              ? 'border-gray-200 bg-gray-50 opacity-75'
-                              : isTableSelected
-                                ? 'border-emerald-500 bg-emerald-50/20 shadow-md shadow-emerald-100'
-                                : 'border-gray-100 bg-white hover:border-emerald-300 hover:shadow-sm'}`}
-                        >
-                          {/* Table Top */}
-                          <div className={`w-full py-2 rounded-xl border-[3px] flex items-center justify-center transition-all
-                            ${!table.isAvailable
-                              ? 'border-gray-300 bg-gray-200 text-gray-500 opacity-60'
-                              : isTableSelected 
-                                ? 'border-emerald-500 bg-emerald-50 text-emerald-700' 
-                                : 'border-gray-200 bg-gray-50 text-gray-400'}`}>
-                            <span className="font-black text-xs uppercase tracking-widest flex items-center gap-1">
-                              <Utensils size={14} /> {table.tableName} {!table.isAvailable && '(Booked)'}
-                            </span>
-                          </div>
-                          
-                          {/* Chairs Row (BMS Style) */}
-                          <div className="flex items-center justify-center gap-2 mt-1 flex-wrap">
-                            {Array.from({ length: table.seats }).map((_, i) => {
-                              const seatId = `${table._id}-${i}`;
-                              const isSelected = selectedSeats.includes(seatId);
-                              
-                              return (
-                                <button 
-                                  key={i} 
-                                  disabled={!table.isAvailable}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    toggleSeatSelection(table._id, i);
-                                  }}
-                                  className={`w-8 h-8 rounded border-[2px] flex items-center justify-center text-xs font-bold transition-all ${
-                                    !table.isAvailable
-                                      ? 'border-gray-400 bg-gray-300 text-gray-600 cursor-not-allowed opacity-60'
-                                      : isSelected 
-                                        ? 'border-emerald-500 bg-emerald-500 text-white shadow-sm scale-110 cursor-pointer' 
-                                        : 'border-emerald-500 bg-white text-gray-500 hover:bg-emerald-50 hover:scale-105 cursor-pointer'
-                                  }`} 
-                                  title={`Seat ${i+1}`}
-                                >
-                                   {String(i + 1).padStart(2, '0')}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
 
               {/* Step 2: Food Selection */}
-              <div className={`glass-card p-6 rounded-3xl transition-opacity duration-500 ${selectedSeats.length === 0 ? 'opacity-50 pointer-events-none' : 'opacity-100'}`}>
+              <div className={`glass-card p-6 rounded-3xl transition-opacity duration-500 ${!hasSlotCapacity ? 'opacity-50 pointer-events-none' : 'opacity-100'}`}>
                 <div className="flex items-center gap-2 mb-6">
-                  <div className={`w-8 h-8 rounded-full flex items-center justify-center font-bold ${selectedSeats.length > 0 ? 'bg-primary text-white' : 'bg-gray-300 text-white'}`}>2</div>
+                  <div className={`w-8 h-8 rounded-full flex items-center justify-center font-bold ${hasSlotCapacity ? 'bg-primary text-white' : 'bg-gray-300 text-white'}`}>2</div>
                   <h2 className="text-2xl font-bold">Pre-Order Food</h2>
                 </div>
                 {(!menuItems || menuItems.length === 0) ? (
@@ -589,6 +743,13 @@ export default function RestaurantDetails() {
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                     {menuItems.map(item => {
                       const qty = cart[item._id] || 0;
+                      const refDate = bookingTime ? new Date(bookingTime) : new Date();
+                      const avail = evaluateMenuItemAvailability(item, refDate);
+                      const badgeText = !avail.isOrderable
+                        ? avail.label
+                        : avail.windowLabel
+                        ? `Hours: ${avail.windowLabel}`
+                        : '';
                       return (
                         <div key={item._id} className="relative flex flex-col items-center">
                           <MenuItemCard
@@ -600,11 +761,16 @@ export default function RestaurantDetails() {
                             price={item.price}
                             originalPrice={item.originalPrice || item.price}
                             quantity={item.quantity || '1 Portion'}
-                            prepTimeInMinutes={item.prepTime || 10}
-                            onAdd={() => handleAddToCart(item._id)}
+                            showPrepTime={false}
+                            disabled={!avail.isOrderable}
+                            availabilityBadge={badgeText}
+                            unavailableReason={avail.reasonCode === 'sold_out' ? 'Marked Sold Out' : 'Outside hours'}
+                            onAdd={() => {
+                              if (avail.isOrderable) handleAddToCart(item._id);
+                            }}
                             className={qty > 0 ? 'border-primary ring-2 ring-primary/20 shadow-md' : 'shadow-sm'}
                           />
-                          {qty > 0 && (
+                          {qty > 0 && avail.isOrderable && (
                             <div className="absolute top-3 left-3 bg-primary text-white font-bold text-xs px-2.5 py-1 rounded-full shadow-md z-20 flex items-center gap-1 animate-in fade-in zoom-in duration-300">
                               {qty} in Cart
                             </div>
@@ -613,7 +779,9 @@ export default function RestaurantDetails() {
                             <div className="absolute bottom-3 right-3 z-20 flex items-center gap-2 bg-background/90 backdrop-blur-sm rounded-full p-1 border border-border shadow-md animate-in fade-in zoom-in duration-300">
                               <button onClick={() => handleRemoveFromCart(item._id)} className="w-7 h-7 flex items-center justify-center bg-white hover:bg-gray-100 rounded-full text-foreground transition-colors font-bold text-xs shadow-sm border border-gray-100" aria-label="Decrease quantity"><Minus size={10} /></button>
                               <span className="font-bold text-sm w-4 text-center text-foreground">{qty}</span>
-                              <button onClick={() => handleAddToCart(item._id)} className="w-7 h-7 flex items-center justify-center bg-primary hover:bg-primary/90 rounded-full text-white transition-colors font-bold text-xs shadow-sm" aria-label="Increase quantity"><Plus size={10} /></button>
+                              {avail.isOrderable && (
+                                <button onClick={() => handleAddToCart(item._id)} className="w-7 h-7 flex items-center justify-center bg-primary hover:bg-primary/90 rounded-full text-white transition-colors font-bold text-xs shadow-sm" aria-label="Increase quantity"><Plus size={10} /></button>
+                              )}
                             </div>
                           )}
                         </div>
@@ -631,15 +799,25 @@ export default function RestaurantDetails() {
                   <ShoppingCart className="text-primary" /> Your Order
                 </h3>
 
-                {!selectedSeats.length ? (
-                  <p className="text-gray-400 text-sm italic text-center py-8">Select at least one seat to begin your order.</p>
+                {!hasSlotCapacity ? (
+                  <p className="text-gray-400 text-sm italic text-center py-8">
+                    Adjust party size or reservation time so available seating capacity covers your group.
+                  </p>
                 ) : (
                   <div className="space-y-4">
-                    <div className="flex justify-between items-center bg-green-50 p-3 rounded-xl border border-green-100">
-                      <span className="text-sm font-medium text-green-800">Selected Tables:</span>
-                      <span className="font-bold text-green-700 max-w-[60%] text-right">
-                        {[...new Set(selectedSeats.map(id => id.split('-')[0]))].map(id => tables.find(t => t._id === id)?.tableName).join(', ')}
-                      </span>
+                    <div className="bg-green-50 p-3 rounded-xl border border-green-100 space-y-1 text-xs">
+                      <div className="flex justify-between items-center gap-2">
+                        <span className="font-medium text-green-800">Table Assignment:</span>
+                        <span className="font-bold text-green-800 text-right">
+                          Assigned by restaurant upon acceptance
+                        </span>
+                      </div>
+                      <div className="flex justify-between items-center gap-2">
+                        <span className="font-medium text-green-800">Party Size:</span>
+                        <span className="font-bold text-green-700">
+                          {numberOfPeople} guest{numberOfPeople === 1 ? '' : 's'}
+                        </span>
+                      </div>
                     </div>
 
                     {totalItems === 0 ? (
@@ -657,23 +835,95 @@ export default function RestaurantDetails() {
                             </div>
                           );
                         })}
+
+                        {billPreview.tippingEnabled && (
+                          <div className="border-t border-dashed pt-3 space-y-2 text-xs">
+                            <p className="font-bold text-gray-600 flex items-center gap-1">
+                              <Heart size={12} className="text-primary" /> Optional Tip (Not Taxed)
+                            </p>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => { setTipAmount(0); setCustomTipInput(''); }}
+                                className={`px-2 py-1 rounded-lg font-bold border ${Number(tipAmount || 0) === 0 ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-gray-600 border-gray-200'}`}
+                              >
+                                No Tip
+                              </button>
+                              {billPreview.suggestedTipPercentages.map((pct) => {
+                                const amt = roundCurrency(billPreview.subtotal * (pct / 100));
+                                return (
+                                  <button
+                                    key={pct}
+                                    type="button"
+                                    onClick={() => { setTipAmount(amt); setCustomTipInput(String(amt)); }}
+                                    className={`px-2 py-1 rounded-lg font-bold border ${Number(tipAmount) === amt && amt > 0 ? 'bg-primary text-white border-primary' : 'bg-white text-gray-700 border-gray-200'}`}
+                                  >
+                                    {pct}%
+                                  </button>
+                                );
+                              })}
+                              <input
+                                type="number"
+                                min="0"
+                                step="1"
+                                placeholder="₹"
+                                value={customTipInput}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setCustomTipInput(raw);
+                                  const n = Number(raw);
+                                  if (raw === '') setTipAmount(0);
+                                  else if (Number.isFinite(n) && n >= 0) setTipAmount(roundCurrency(n));
+                                }}
+                                className="w-16 px-2 py-1 rounded-lg border border-gray-200 text-xs"
+                              />
+                            </div>
+                          </div>
+                        )}
+
                         <div className="border-t border-dashed pt-3 mt-3 space-y-1">
                           <div className="flex justify-between items-center text-sm text-gray-600">
-                            <span>Subtotal</span>
-                            <span>₹{totalPrice.toFixed(2)}</span>
+                            <span>Food Subtotal</span>
+                            <span>₹{billPreview.subtotal.toFixed(2)}</span>
                           </div>
-                          <div className="flex justify-between items-center text-sm text-gray-600">
-                            <span>GST (5%)</span>
-                            <span>₹{(totalPrice * 0.05).toFixed(2)}</span>
-                          </div>
+                          {billPreview.taxAmount > 0 && (
+                            <div className="flex justify-between items-center text-sm text-gray-600">
+                              <span>GST ({billPreview.gstPercentage}%)</span>
+                              <span>₹{billPreview.taxAmount.toFixed(2)}</span>
+                            </div>
+                          )}
+                          {billPreview.serviceChargeAmount > 0 && (
+                            <div className="flex justify-between items-center text-sm text-gray-600">
+                              <span>Service Charge</span>
+                              <span>₹{billPreview.serviceChargeAmount.toFixed(2)}</span>
+                            </div>
+                          )}
+                          {billPreview.additionalCharges.map((ch, idx) => (
+                            <div key={idx} className="flex justify-between items-center text-sm text-gray-600">
+                              <span>{ch.name}</span>
+                              <span>₹{Number(ch.amount || 0).toFixed(2)}</span>
+                            </div>
+                          ))}
+                          {billPreview.tipAmount > 0 && (
+                            <div className="flex justify-between items-center text-sm text-emerald-700 font-semibold">
+                              <span>Optional Tip</span>
+                              <span>₹{billPreview.tipAmount.toFixed(2)}</span>
+                            </div>
+                          )}
                           <div className="flex justify-between items-center text-lg font-black pt-1">
                             <span>Total</span>
-                            <span className="text-primary">₹{(totalPrice * 1.05).toFixed(2)}</span>
+                            <span className="text-primary">₹{billPreview.totalAmount.toFixed(2)}</span>
                           </div>
                           <div className="flex justify-between items-center text-sm font-bold text-orange-600 mt-1 bg-orange-50 p-2 rounded-lg border border-orange-100">
-                            <span>Advance to Pay (30%)</span>
-                            <span>₹{(totalPrice * 1.05 * 0.30).toFixed(2)}</span>
+                            <span>Advance to Pay ({billPreview.advanceLabel})</span>
+                            <span>₹{billPreview.advanceAmount.toFixed(2)}</span>
                           </div>
+                          {billPreview.advanceAmount < billPreview.totalAmount && (
+                            <div className="flex justify-between items-center text-xs text-gray-500 pt-1">
+                              <span>Due Later at Restaurant</span>
+                              <span>₹{billPreview.remainingAmount.toFixed(2)}</span>
+                            </div>
+                          )}
                         </div>
                       </div>
                     )}
@@ -829,27 +1079,9 @@ export default function RestaurantDetails() {
                       </div>
 
                       <div>
-                        <label htmlFor="bookingTime" className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">
-                          Date & Time (optional)
-                        </label>
-                        <div className="relative">
-                          <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400">
-                            <Calendar size={15} />
-                          </span>
-                          <input
-                            id="bookingTime"
-                            type="datetime-local"
-                            value={bookingTime}
-                            onChange={e => {
-                              const nextTime = e.target.value;
-                              setBookingTime(nextTime);
-                              setSelectedSeats([]);
-                              refreshRestaurant(nextTime);
-                            }}
-                            className="w-full pl-9 pr-4 py-2.5 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-white"
-                          />
-                        </div>
-                        <p className="text-xs text-gray-400 mt-1">Peak hours (7–9 PM) may have a wait time.</p>
+                        <p className="text-xs text-gray-500">
+                          Your reservation request is sent to the restaurant for acceptance before kitchen preparation begins.
+                        </p>
                       </div>
 
 
@@ -866,7 +1098,7 @@ export default function RestaurantDetails() {
                     <button
                       id="confirmBookingBtn"
                       onClick={handleBookTable}
-                      disabled={selectedSeats.length === 0 || bookingLoading || isCapacityExceeded}
+                      disabled={bookingLoading || isCapacityExceeded}
                       className="w-full bg-primary text-white py-4 rounded-xl font-bold hover:bg-primary/90 transition-all disabled:opacity-50 disabled:scale-100 hover:scale-105 shadow-md mt-6"
                     >
                       {bookingLoading ? (
@@ -877,7 +1109,7 @@ export default function RestaurantDetails() {
                           </svg>
                           Confirming...
                         </span>
-                      ) : 'Confirm Booking & Pay'}
+                      ) : billPreview.advanceAmount <= 0 ? 'Confirm Reservation' : 'Confirm Booking & Pay'}
                     </button>
                   </div>
                 )}

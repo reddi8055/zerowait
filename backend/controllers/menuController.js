@@ -9,6 +9,15 @@ import {
   ImageValidationError,
   StorageConfigError,
 } from '../utils/imageStorage.js';
+import {
+  normalizeAvailabilitySchedule,
+  validateAvailabilitySchedule,
+  evaluateMenuItemAvailability,
+} from '../utils/menuAvailability.js';
+import {
+  resolveItemPrepTimeMinutes,
+  validatePrepTimeMinutes,
+} from '../utils/scheduling.js';
 
 const VALID_CATEGORIES = new Set(['starter', 'main', 'dessert', 'drink']);
 
@@ -23,15 +32,59 @@ function parseBool(val, fallback) {
   return Boolean(val);
 }
 
-export function serializeMenuItem(doc) {
+function parseReferenceDate(rawBookingTime) {
+  if (!rawBookingTime) return new Date();
+  const d = new Date(rawBookingTime);
+  return Number.isNaN(d.getTime()) ? new Date() : d;
+}
+
+function extractSchedulePayload(data) {
+  if (data.availabilitySchedule !== undefined) {
+    return validateAvailabilitySchedule(data.availabilitySchedule);
+  }
+  if (
+    data.scheduleEnabled !== undefined ||
+    data.availableFrom !== undefined ||
+    data.availableTo !== undefined
+  ) {
+    return validateAvailabilitySchedule({
+      enabled: data.scheduleEnabled,
+      startTime: data.availableFrom,
+      endTime: data.availableTo,
+    });
+  }
+  return null;
+}
+
+export function serializeMenuItem(doc, referenceTime = new Date()) {
   const obj = typeof doc?.toObject === 'function' ? doc.toObject() : { ...doc };
   const image = resolveCurrentAsset(obj.image, obj.imageUrl);
-  return {
+  const availabilitySchedule = normalizeAvailabilitySchedule(obj.availabilitySchedule);
+  const resolvedPrepTime = resolveItemPrepTimeMinutes(obj);
+  const withSchedule = {
     ...obj,
+    prepTime: resolvedPrepTime,
+    preparationTimeMinutes: resolvedPrepTime,
     description: obj.description || '',
     image,
     imageUrl: image.url,
+    availabilitySchedule,
   };
+  return {
+    ...withSchedule,
+    availabilityStatus: evaluateMenuItemAvailability(withSchedule, referenceTime),
+  };
+}
+
+/**
+ * Customer-facing public serializer: explicitly strips internal item preparation times
+ * so customers never see restaurant item configuration before live order cooking starts.
+ */
+export function serializePublicMenuItem(doc, referenceTime = new Date()) {
+  const sanitized = serializeMenuItem(doc, referenceTime);
+  delete sanitized.prepTime;
+  delete sanitized.preparationTimeMinutes;
+  return sanitized;
 }
 
 export const getMenu = async (req, res) => {
@@ -61,12 +114,13 @@ export const getPublicMenu = async (req, res) => {
       return res.status(404).json({ error: 'Restaurant not found.' });
     }
 
-    const rawItems = await MenuItem.find({ restaurantId, isAvailable: true })
-      .select('-__v')
+    const referenceTime = parseReferenceDate(req.query?.bookingTime);
+    const rawItems = await MenuItem.find({ restaurantId })
+      .select('-__v -prepTime -preparationTimeMinutes')
       .sort({ category: 1, createdAt: -1 })
       .lean();
 
-    res.json(rawItems.map(serializeMenuItem));
+    res.json(rawItems.map((m) => serializePublicMenuItem(m, referenceTime)));
   } catch (error) {
     console.error('Public Menu GET Error:', error);
     res.status(500).json({ error: 'Failed to fetch menu' });
@@ -95,9 +149,14 @@ export const addMenuItem = async (req, res) => {
       return res.status(400).json({ error: 'Original price must be a non-negative number.' });
     }
 
-    const resolvedPrepTime = Number(data.preparationTimeMinutes ?? data.prepTime ?? 20);
-    const prepTime = Number.isFinite(resolvedPrepTime) && resolvedPrepTime > 0 ? Math.round(resolvedPrepTime) : 20;
+    const rawPrepInput = data.preparationTimeMinutes !== undefined ? data.preparationTimeMinutes : data.prepTime;
+    const prepTime = validatePrepTimeMinutes(rawPrepInput, { required: true });
     const description = typeof data.description === 'string' ? data.description.trim().slice(0, 300) : '';
+    let availabilitySchedule = { enabled: false, startTime: '', endTime: '' };
+    const parsedSchedule = extractSchedulePayload(data);
+    if (parsedSchedule) {
+      availabilitySchedule = parsedSchedule;
+    }
 
     let imageMeta = { url: '', publicId: '', provider: 'none' };
     if (req.file) {
@@ -130,12 +189,16 @@ export const addMenuItem = async (req, res) => {
       isVegetarian: parseBool(data.isVegetarian, true),
       quantity: (typeof data.quantity === 'string' && data.quantity.trim()) || '1 Portion',
       isAvailable: parseBool(data.isAvailable, true),
+      availabilitySchedule,
     });
 
     res.status(201).json(serializeMenuItem(newItem));
   } catch (error) {
     if (uploadedAsset) {
       await deleteManagedImage(uploadedAsset, { strict: false });
+    }
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message });
     }
     if (error instanceof ImageValidationError || error instanceof StorageConfigError) {
       return res.status(error.statusCode).json({ error: error.message });
@@ -197,18 +260,20 @@ export const updateMenuItem = async (req, res) => {
     }
 
     if (data.preparationTimeMinutes !== undefined || data.prepTime !== undefined) {
-      const prep = Number(data.preparationTimeMinutes ?? data.prepTime);
-      if (!Number.isFinite(prep) || prep < 1) {
-        return res.status(400).json({ error: 'Preparation time must be at least 1 minute.' });
-      }
-      updates.prepTime = Math.round(prep);
-      updates.preparationTimeMinutes = Math.round(prep);
+      const rawPrep = data.preparationTimeMinutes !== undefined ? data.preparationTimeMinutes : data.prepTime;
+      const prep = validatePrepTimeMinutes(rawPrep, { required: true });
+      updates.prepTime = prep;
+      updates.preparationTimeMinutes = prep;
     }
 
     if (data.isVegetarian !== undefined) updates.isVegetarian = parseBool(data.isVegetarian, existing.isVegetarian);
     if (data.isAvailable !== undefined) updates.isAvailable = parseBool(data.isAvailable, existing.isAvailable);
     if (data.quantity !== undefined && String(data.quantity).trim()) {
       updates.quantity = String(data.quantity).trim();
+    }
+    const parsedSchedule = extractSchedulePayload(data);
+    if (parsedSchedule) {
+      updates.availabilitySchedule = parsedSchedule;
     }
 
     let updated;
@@ -246,6 +311,9 @@ export const updateMenuItem = async (req, res) => {
       menuItem: serializeMenuItem(updated),
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     if (error instanceof ImageValidationError || error instanceof StorageConfigError) {
       return res.status(error.statusCode).json({ error: error.message });
     }
@@ -296,6 +364,9 @@ export const uploadMenuItemImage = async (req, res) => {
       menuItem: serializeMenuItem(updatedRecord),
     });
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     if (error instanceof ImageValidationError || error instanceof StorageConfigError) {
       return res.status(error.statusCode).json({ error: error.message });
     }

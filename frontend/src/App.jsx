@@ -57,7 +57,7 @@ function ProtectedRoute({ allowedRoles, children }) {
         : '/map';
 
     return (
-      <div className="glass-card max-w-md mx-auto p-8 rounded-2xl text-center space-y-4">
+      <div className="glass-card max-w-md mx-auto my-24 p-8 rounded-2xl text-center space-y-4">
         <h2 className="text-2xl font-bold text-gray-800">Access Restricted</h2>
         <p className="text-sm text-gray-500">
           Your account ({authState.user.role}) does not have permission to view this page.
@@ -99,11 +99,9 @@ function App() {
             <Route
               path="/restaurant-portal"
               element={
-                <PageLayout>
-                  <ProtectedRoute allowedRoles={['restaurant']}>
-                    <RestaurantPortal />
-                  </ProtectedRoute>
-                </PageLayout>
+                <ProtectedRoute allowedRoles={['restaurant']}>
+                  <RestaurantPortal />
+                </ProtectedRoute>
               }
             />
             <Route path="/restaurant/:id" element={<RestaurantDetail />} />

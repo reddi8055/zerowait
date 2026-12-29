@@ -1,11 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Clock, CheckCircle, ChefHat, Utensils, XCircle,
-  QrCode, Download, RefreshCw, Copy, Check, RotateCw, CreditCard, Sparkles
+  QrCode, Download, RefreshCw, Copy, Check, RotateCw, CreditCard, Receipt, Heart
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { API } from '@/lib/api';
-import TableCheckInScanner from '@/components/booking/TableCheckInScanner';
+import { formatRefundBadge } from '@/lib/billing';
+import DigitalReceiptModal from '@/components/booking/DigitalReceiptModal';
+import LiveKitchenExperience from '@/components/kitchen/LiveKitchenExperience';
 
 function loadRazorpayScript() {
   return new Promise((resolve) => {
@@ -19,8 +21,14 @@ function loadRazorpayScript() {
 }
 
 function getKitchenDisplayStatus(order) {
+  if (order.approvalStatus === 'rejected') {
+    return { label: 'Rejected', cls: 'bg-red-50 text-red-600 border-red-200' };
+  }
   if (order.status === 'cancelled' || order.kitchenStatus === 'cancelled') {
     return { label: 'Cancelled', cls: 'bg-red-50 text-red-600 border-red-200' };
+  }
+  if (order.approvalStatus === 'pending') {
+    return { label: 'Awaiting Approval', cls: 'bg-amber-50 text-amber-800 border-amber-200' };
   }
   if (!order.items || order.items.length === 0) {
     return { label: 'Table Only', cls: 'bg-slate-50 text-slate-600 border-slate-200' };
@@ -47,50 +55,37 @@ function getKitchenDisplayStatus(order) {
 }
 
 function getFriendlyOrderMessage(order) {
+  if (order.approvalStatus === 'rejected') {
+    return 'This reservation request was declined by the restaurant.';
+  }
   if (order.status === 'cancelled' || order.kitchenStatus === 'cancelled') {
     return 'This reservation has been cancelled.';
   }
   if (order.status === 'pending' || order.paymentStatus === 'unpaid') {
-    return 'Complete your advance payment to confirm your reservation.';
+    return 'Complete your advance payment to submit your reservation request.';
+  }
+  if (order.approvalStatus === 'pending') {
+    return 'Pending Restaurant Approval — Your request has been sent to the restaurant. Food preparation begins once accepted.';
   }
   if (order.status === 'served' || order.status === 'completed' || order.kitchenStatus === 'served') {
     return 'Your pre-ordered food has been served. Enjoy your meal!';
   }
   if (order.status === 'ready' || order.kitchenStatus === 'ready') {
-    return 'Your food is ready! The restaurant will serve it when appropriate.';
+    return 'Your food is ready to serve! Enjoy your meal when you arrive.';
   }
   if (order.status === 'preparing' || order.kitchenStatus === 'preparing') {
-    return 'Your food is being freshly prepared.';
+    return 'Accepted by restaurant — Your pre-ordered food is being freshly prepared!';
+  }
+  if (order.tableConfirmationStatus === 'awaiting_confirmation') {
+    return 'Waiting for restaurant approval & table confirmation...';
   }
   if (!order.items || order.items.length === 0) {
-    return 'Your table reservation is confirmed for your selected date and time.';
-  }
-  if (order.checkInStatus !== 'checked_in') {
-    return 'Please scan the table QR at your assigned table. Kitchen preparation will begin after check-in.';
+    return 'Reservation accepted! Your table is reserved for your scheduled arrival.';
   }
   if (order.kitchenCategory === 'due_for_preparation' || order.isDueForPreparation) {
-    return 'The restaurant will start preparing your food soon.';
+    return 'Reservation accepted! The restaurant kitchen is scheduled to prepare your food now.';
   }
-  return 'Your food is scheduled for preparation before your reservation.';
-}
-
-function getProgressSteps(order) {
-  const isPaidConfirmed = order.status !== 'pending' && order.paymentStatus !== 'unpaid';
-  const ks = order.kitchenStatus || 'scheduled';
-  const stageIdx =
-    order.status === 'completed' || order.status === 'served' || ks === 'served' ? 4
-    : order.status === 'ready' || ks === 'ready' ? 3
-    : order.status === 'preparing' || ks === 'preparing' ? 2
-    : isPaidConfirmed ? 1
-    : 0;
-
-  return [
-    { key: 'confirmed', label: 'Booking Confirmed', done: isPaidConfirmed, active: !isPaidConfirmed },
-    { key: 'scheduled', label: 'Food Preparation Scheduled', done: stageIdx >= 1, active: stageIdx === 1 },
-    { key: 'preparing', label: 'Preparing', done: stageIdx >= 2, active: stageIdx === 2 },
-    { key: 'ready', label: 'Ready to Serve', done: stageIdx >= 3, active: stageIdx === 3 },
-    { key: 'served', label: 'Served', done: stageIdx >= 4, active: stageIdx === 4 },
-  ];
+  return 'Reservation accepted! Your food is scheduled for preparation before your arrival.';
 }
 
 function formatDateTime(value) {
@@ -106,6 +101,10 @@ export default function MyOrders() {
   const [refreshError, setRefreshError] = useState('');
   const [payingBookingId, setPayingBookingId] = useState(null);
   const [paymentBanner, setPaymentBanner] = useState(null);
+  const [receiptBookingId, setReceiptBookingId] = useState(null);
+  const [expandedCompleted, setExpandedCompleted] = useState({});
+  const [tipInputs, setTipInputs] = useState({});
+  const [savingTipId, setSavingTipId] = useState(null);
   const inFlightRef = useRef(false);
 
   // Review Modal State
@@ -134,7 +133,6 @@ export default function MyOrders() {
   const [resendingQr, setResendingQr] = useState(false);
   const [regeneratingQr, setRegeneratingQr] = useState(false);
   const [copiedPayload, setCopiedPayload] = useState(false);
-  const [scannerOpen, setScannerOpen] = useState(false);
 
   const fetchOrders = useCallback(async ({ background = false } = {}) => {
     if (inFlightRef.current) return;
@@ -177,15 +175,56 @@ export default function MyOrders() {
     return () => { active = false; };
   }, []);
 
-  // Lightweight polling (~10s) while user has active or unsettled orders
+  // Fast live polling (3s) while waiting for restaurant approval or table confirmation, 10s otherwise
+  const hasPendingApproval = orders.some(
+    (o) => !['cancelled', 'completed'].includes(o.status) && (o.approvalStatus === 'pending' || o.tableConfirmationStatus === 'awaiting_confirmation')
+  );
   const hasActiveOrder = orders.some(
     (o) => !['completed', 'cancelled'].includes(o.status) || (o.remainingAmount > 0 && o.paymentStatus !== 'paid' && o.status !== 'cancelled')
   );
   useEffect(() => {
     if (!hasActiveOrder) return;
-    const id = setInterval(() => fetchOrders({ background: true }), 10000);
+    const intervalMs = hasPendingApproval ? 3000 : 10000;
+    const id = setInterval(() => fetchOrders({ background: true }), intervalMs);
     return () => clearInterval(id);
-  }, [hasActiveOrder, fetchOrders]);
+  }, [hasActiveOrder, hasPendingApproval, fetchOrders]);
+
+  const handleUpdateOrderTip = async (order, nextTipValue) => {
+    if (savingTipId) return;
+    setSavingTipId(order._id);
+    setPaymentBanner(null);
+    try {
+      const res = await fetch(`${API}/api/bookings/${order._id}/tip`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ tipAmount: Number(nextTipValue || 0) }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPaymentBanner({
+          bookingId: order._id,
+          type: 'error',
+          text: data.error || 'Could not update optional tip.',
+        });
+      } else {
+        setPaymentBanner({
+          bookingId: order._id,
+          type: 'success',
+          text: data.message || 'Optional tip updated.',
+        });
+        await fetchOrders();
+      }
+    } catch {
+      setPaymentBanner({
+        bookingId: order._id,
+        type: 'error',
+        text: 'Network error while updating tip.',
+      });
+    } finally {
+      setSavingTipId(null);
+    }
+  };
 
   const handlePayRemaining = async (order) => {
     if (payingBookingId) return;
@@ -437,12 +476,19 @@ export default function MyOrders() {
     return <div className="min-h-[50vh] flex items-center justify-center font-bold text-xl text-gray-500">Loading your orders...</div>;
   }
 
-  const getStatusBadge = (status) => {
+  const getStatusBadge = (order) => {
+    if (order.approvalStatus === 'rejected') {
+      return <span className="flex items-center gap-1 bg-red-50 text-red-700 px-3 py-1 rounded-full text-sm font-bold border border-red-200"><XCircle size={16} /> Rejected</span>;
+    }
+    if (order.approvalStatus === 'pending') {
+      return <span className="flex items-center gap-1 bg-amber-50 text-amber-800 px-3 py-1 rounded-full text-sm font-bold border border-amber-200"><Clock size={16} /> Pending Approval</span>;
+    }
+    const status = order.status;
     switch (status) {
       case 'pending':
         return <span className="flex items-center gap-1 bg-amber-50 text-amber-700 px-3 py-1 rounded-full text-sm font-bold border border-amber-200"><Clock size={16} /> Pending Payment</span>;
       case 'confirmed':
-        return <span className="flex items-center gap-1 bg-blue-50 text-blue-600 px-3 py-1 rounded-full text-sm font-bold border border-blue-100"><CheckCircle size={16} /> Confirmed</span>;
+        return <span className="flex items-center gap-1 bg-blue-50 text-blue-600 px-3 py-1 rounded-full text-sm font-bold border border-blue-100"><CheckCircle size={16} /> Accepted</span>;
       case 'preparing':
         return <span className="flex items-center gap-1 bg-yellow-50 text-yellow-600 px-3 py-1 rounded-full text-sm font-bold border border-yellow-100"><ChefHat size={16} /> Preparing Food</span>;
       case 'ready':
@@ -464,10 +510,10 @@ export default function MyOrders() {
         <div className="absolute -top-10 -right-10 w-40 h-40 bg-primary opacity-5 rounded-full blur-3xl"></div>
         <div className="relative z-10">
           <h1 className="text-3xl font-black mb-2 flex items-center gap-3">
-            <Utensils className="text-primary" size={32} /> My Orders & Live Prep
+            <Utensils className="text-primary" size={32} /> My Orders &amp; Live Prep
           </h1>
           <p className="text-gray-500 text-sm">
-            Track your reservation and live kitchen status. Pre-ordered food is released to the kitchen after your table QR check-in.
+            Track restaurant approval, live advance kitchen progress, itemized bills, and printable PDF receipts.
           </p>
         </div>
         <button
@@ -499,15 +545,27 @@ export default function MyOrders() {
         <div className="space-y-6">
           {orders.map((order) => {
             const hasFood = Boolean(order.items && order.items.length > 0);
-            const isCancelled = order.status === 'cancelled';
+            const isRejected = order.approvalStatus === 'rejected';
+            const isPendingApproval = order.approvalStatus === 'pending';
+            const isCancelled = order.status === 'cancelled' || isRejected;
             const remainingAmt = Number(
-              order.remainingAmount ?? Math.max(0, (order.totalAmount || 0) - (order.advanceAmount || 0))
+              order.remainingAmount ?? Math.max(0, (order.totalAmount || 0) - (order.advanceAmount || 0) - (order.finalCollectedAmount || 0))
             );
-            const canPayRemaining = order.status === 'served' && remainingAmt > 0 && order.paymentStatus !== 'paid';
-            const canShowOptionalRef = order.hasQr && !['served', 'completed', 'cancelled'].includes(order.status);
+            const canPayRemaining = order.status === 'served' && !isRejected && remainingAmt > 0 && order.paymentStatus !== 'paid';
+            const canShowOptionalRef = order.hasQr && !isPendingApproval && !['served', 'completed', 'cancelled'].includes(order.status);
             const canReview = ['served', 'completed'].includes(order.status) && !order.isReviewed;
-            const steps = hasFood ? getProgressSteps(order) : [];
+            const canAdjustTip = Boolean(
+              order.billingSnapshot?.tippingEnabled &&
+              !isRejected &&
+              !['cancelled', 'completed'].includes(order.status) &&
+              order.paymentStatus !== 'paid'
+            );
             const kitchenBadge = getKitchenDisplayStatus(order);
+            const showLiveStageInline = !isCancelled && hasFood && (order.status !== 'completed' || expandedCompleted[order._id]);
+            const refundMeta = formatRefundBadge(order.refundStatus);
+            const additionalList = Array.isArray(order.billingSnapshot?.additionalCharges)
+              ? order.billingSnapshot.additionalCharges
+              : [];
 
             return (
               <div key={order._id} className="glass-card p-6 rounded-3xl border border-gray-100 hover:border-orange-200 transition-colors shadow-sm">
@@ -527,7 +585,13 @@ export default function MyOrders() {
                       Reservation: {formatDateTime(order.reservationStart || order.bookingTime)}
                     </p>
                     <p className="text-sm text-gray-500 font-medium">
-                      Tables: {order.tableIds?.map(t => t.tableName).join(', ') || 'N/A'} • {order.numberOfPeople} People
+                      Tables:{' '}
+                      {order.tableConfirmationStatus === 'awaiting_confirmation' ? (
+                        <span className="font-bold text-orange-600">Please wait for confirmation from restaurant</span>
+                      ) : (
+                        order.tableDisplayLabel || order.assignedTables?.map(t => t.tableName).join(' + ') || order.tableIds?.map(t => t.tableName).join(' + ') || 'Confirmed Table'
+                      )}{' '}
+                      • {order.numberOfPeople} People
                     </p>
                     {(order.recipient?.name || order.customerName) && (
                       <p className="text-xs text-gray-600">
@@ -541,18 +605,41 @@ export default function MyOrders() {
                     </p>
                     {!isCancelled && hasFood && order.status === 'confirmed' && (
                       <p className="text-[11px] text-gray-500">
-                        Your restaurant will prepare your pre-ordered food according to your reservation schedule, helping reduce your waiting time.
+                        {isPendingApproval
+                          ? 'Kitchen preparation is held until the restaurant reviews and accepts your reservation.'
+                          : 'Your restaurant will prepare your pre-ordered food according to your reservation schedule, helping reduce your waiting time.'}
                       </p>
+                    )}
+                    {isRejected && (
+                      <div className="mt-2 p-3 rounded-xl bg-red-50 border border-red-200 text-xs space-y-1">
+                        {order.rejectionReason && (
+                          <p className="text-red-900"><strong>Rejection Reason:</strong> {order.rejectionReason}</p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={`font-bold px-2.5 py-0.5 rounded-full border ${refundMeta.cls}`}>
+                            {refundMeta.label}
+                            {Number(order.refundAmount || 0) > 0 ? ` · ₹${Number(order.refundAmount).toFixed(2)}` : ''}
+                          </span>
+                          {order.refundNote && <span className="text-red-800">{order.refundNote}</span>}
+                        </div>
+                      </div>
                     )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {getStatusBadge(order.status)}
+                    {getStatusBadge(order)}
                     {hasFood && (
                       <span className={`text-xs font-bold px-3 py-1 rounded-full border ${kitchenBadge.cls}`}>
                         Kitchen: {kitchenBadge.label}
                       </span>
                     )}
+                    <button
+                      type="button"
+                      onClick={() => setReceiptBookingId(order._id)}
+                      className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 bg-white text-slate-800 border border-slate-300 rounded-full hover:bg-slate-50 transition-colors"
+                    >
+                      <Receipt size={14} className="text-primary" /> View / PDF Receipt
+                    </button>
                     {canShowOptionalRef && (
                       <button
                         type="button"
@@ -579,40 +666,23 @@ export default function MyOrders() {
                   </div>
                 </div>
 
-                {/* Live Food Preparation Stepper */}
+                {/* Live Kitchen Experience (synchronized server timer + animated culinary stage) */}
                 {!isCancelled && hasFood && (
-                  <div className="mb-5 bg-slate-50 border border-slate-200/80 rounded-2xl p-4">
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                      <span className="text-xs font-black uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
-                        <Sparkles size={14} className="text-primary" /> Live Food Status
-                      </span>
-                      {order.recommendedPrepStartAt && order.kitchenStatus === 'scheduled' && (
-                        <span className="text-[11px] font-semibold text-slate-500">
-                          Recommended kitchen start: {new Date(order.recommendedPrepStartAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                        </span>
-                      )}
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-                      {steps.map((step) => (
-                        <div
-                          key={step.key}
-                          className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center gap-2 transition-colors ${
-                            step.done
-                              ? 'bg-green-50 border-green-200 text-green-800'
-                              : step.active
-                              ? 'bg-orange-50 border-orange-300 text-orange-800'
-                              : 'bg-white border-slate-200 text-slate-400'
-                          }`}
+                  <div className="mb-5">
+                    {showLiveStageInline ? (
+                      <LiveKitchenExperience order={order} />
+                    ) : (
+                      <div className="flex items-center justify-between px-4 py-2.5 rounded-2xl bg-slate-900 text-zinc-200 text-xs">
+                        <span className="font-semibold">Meal Served &amp; Completed — Live Kitchen Replay available</span>
+                        <button
+                          type="button"
+                          onClick={() => setExpandedCompleted((p) => ({ ...p, [order._id]: true }))}
+                          className="px-3 py-1 rounded-full bg-orange-500/20 text-orange-300 border border-orange-500/40 font-bold hover:bg-orange-500/30 transition-colors"
                         >
-                          <span className={`w-4 h-4 rounded-full flex items-center justify-center text-[10px] shrink-0 ${
-                            step.done ? 'bg-green-600 text-white' : 'border border-current'
-                          }`}>
-                            {step.done ? '✓' : '○'}
-                          </span>
-                          <span className="leading-tight">{step.label}</span>
-                        </div>
-                      ))}
-                    </div>
+                          View Kitchen Stage
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -651,9 +721,39 @@ export default function MyOrders() {
                   </div>
 
                   <div className="bg-gray-50 p-4 rounded-2xl flex flex-col justify-between border border-gray-100 space-y-3">
-                    <div className="space-y-2">
-                      <div className="flex justify-between items-center">
-                        <span className="text-gray-500 font-medium text-sm">Total Order Amount</span>
+                    <div className="space-y-1.5 text-xs">
+                      {Number(order.subtotal || 0) > 0 && (
+                        <div className="flex justify-between text-gray-600">
+                          <span>Food Subtotal</span>
+                          <span>₹{Number(order.subtotal).toFixed(2)}</span>
+                        </div>
+                      )}
+                      {Number(order.taxAmount || 0) > 0 && (
+                        <div className="flex justify-between text-gray-600">
+                          <span>GST</span>
+                          <span>₹{Number(order.taxAmount).toFixed(2)}</span>
+                        </div>
+                      )}
+                      {Number(order.serviceChargeAmount || 0) > 0 && (
+                        <div className="flex justify-between text-gray-600">
+                          <span>Service Charge</span>
+                          <span>₹{Number(order.serviceChargeAmount).toFixed(2)}</span>
+                        </div>
+                      )}
+                      {additionalList.map((ch, idx) => (
+                        <div key={idx} className="flex justify-between text-gray-600">
+                          <span>{ch.name}</span>
+                          <span>₹{Number(ch.amount || 0).toFixed(2)}</span>
+                        </div>
+                      ))}
+                      {Number(order.tipAmount || 0) > 0 && (
+                        <div className="flex justify-between text-emerald-700 font-semibold">
+                          <span>Optional Tip</span>
+                          <span>₹{Number(order.tipAmount).toFixed(2)}</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between items-center pt-1 border-t border-gray-200/70">
+                        <span className="text-gray-600 font-bold text-sm">Total Order Amount</span>
                         <span className="font-black text-lg text-gray-900">₹{(order.totalAmount || 0).toFixed(2)}</span>
                       </div>
                       <div className="flex justify-between items-center">
@@ -662,6 +762,12 @@ export default function MyOrders() {
                           ₹{(order.advanceAmount || 0).toFixed(2)}
                         </span>
                       </div>
+                      {Number(order.finalCollectedAmount || 0) > 0 && (
+                        <div className="flex justify-between items-center text-emerald-700 font-semibold">
+                          <span>Final Settled</span>
+                          <span>₹{Number(order.finalCollectedAmount).toFixed(2)}</span>
+                        </div>
+                      )}
                       <div className="flex justify-between items-center pt-1 border-t border-gray-200/70">
                         <span className="text-gray-700 font-bold text-sm">Remaining Balance</span>
                         {order.paymentStatus === 'paid' || remainingAmt <= 0 ? (
@@ -673,6 +779,46 @@ export default function MyOrders() {
                         )}
                       </div>
                     </div>
+
+                    {canAdjustTip && (
+                      <div className="p-2.5 rounded-xl bg-white border border-gray-200 space-y-2 text-xs">
+                        <p className="font-bold text-gray-700 flex items-center gap-1">
+                          <Heart size={13} className="text-primary" /> Add / Update Optional Tip
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <input
+                            type="number"
+                            min="0"
+                            step="1"
+                            placeholder={String(order.tipAmount || 0)}
+                            value={tipInputs[order._id] ?? String(order.tipAmount || '')}
+                            onChange={(e) => setTipInputs((p) => ({ ...p, [order._id]: e.target.value }))}
+                            className="w-24 px-2.5 py-1 rounded-lg border border-gray-200 text-xs"
+                          />
+                          <button
+                            type="button"
+                            disabled={savingTipId === order._id}
+                            onClick={() => handleUpdateOrderTip(order, tipInputs[order._id] ?? 0)}
+                            className="px-2.5 py-1 rounded-lg bg-slate-900 text-white font-bold text-[11px] hover:bg-primary disabled:opacity-50"
+                          >
+                            {savingTipId === order._id ? 'Saving...' : 'Save Tip'}
+                          </button>
+                          {Number(order.tipAmount || 0) > 0 && (
+                            <button
+                              type="button"
+                              disabled={savingTipId === order._id}
+                              onClick={() => {
+                                setTipInputs((p) => ({ ...p, [order._id]: '0' }));
+                                handleUpdateOrderTip(order, 0);
+                              }}
+                              className="px-2 py-1 rounded-lg border border-gray-200 text-gray-600 font-semibold text-[11px]"
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     {paymentBanner && paymentBanner.bookingId === order._id && (
                       <div className={`text-xs font-bold p-2.5 rounded-xl border ${
@@ -743,19 +889,10 @@ export default function MyOrders() {
                   className="w-56 h-56 mx-auto rounded-2xl border-2 border-orange-200 p-2 bg-white shadow-sm"
                 />
                 <p className="text-xs text-gray-600 font-medium leading-relaxed">
-                  Use this booking pass together with the table QR when you arrive. Kitchen preparation starts only after successful table check-in.
+                  Optional booking reference pass for quick identification at the restaurant. Pre-ordered food preparation follows your accepted reservation schedule automatically.
                 </p>
 
                 <div className="flex flex-wrap justify-center gap-2">
-                  {qrModal.qrPayload && qrModal.status === 'confirmed' && (
-                    <button
-                      type="button"
-                      onClick={() => setScannerOpen(true)}
-                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-green-600 text-white hover:bg-green-700"
-                    >
-                      <QrCode size={14} /> Scan at Table
-                    </button>
-                  )}
                   {qrModal.qrDataUrl && (
                     <a
                       href={qrModal.qrDataUrl}
@@ -804,22 +941,11 @@ export default function MyOrders() {
         </div>
       )}
 
-      {scannerOpen && qrModal.qrPayload && (
-        <TableCheckInScanner
-          bookingId={qrModal.bookingId}
-          bookingQrPayload={qrModal.qrPayload}
-          onClose={() => setScannerOpen(false)}
-          onSuccess={() => {
-            setScannerOpen(false);
-            setQrModal((prev) => ({
-              ...prev,
-              status: 'confirmed',
-              isOpen: false,
-            }));
-            fetchOrders();
-          }}
-        />
-      )}
+      <DigitalReceiptModal
+        isOpen={Boolean(receiptBookingId)}
+        bookingId={receiptBookingId}
+        onClose={() => setReceiptBookingId(null)}
+      />
 
       {/* Review Modal */}
       {reviewModal.isOpen && (

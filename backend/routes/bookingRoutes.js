@@ -1,7 +1,14 @@
 import express from 'express';
 import {
   createBooking,
+  getBookingBillingPreview,
+  updateBookingTip,
+  getBookingReceipt,
+  downloadBookingReceiptPdf,
   getRestaurantBookings,
+  acceptBooking,
+  rejectBooking,
+  markManualRefundCompleted,
   updateBookingStatus,
   getUserBookings,
   getBookingQR,
@@ -11,19 +18,22 @@ import {
   getBookingPaymentSummary,
   payRemainingBalance,
   checkInBooking,
+  confirmBookingTable,
+  scanBookingCheckIn,
+  getBookingPreparationState,
+  startBookingPreparation,
+  extendBookingPreparation,
+  markBookingPreparationReady,
 } from '../controllers/bookingController.js';
 import { protect, authorize } from '../middleware/authMiddleware.js';
-import { rateLimit } from 'express-rate-limit';
+import { createQrCheckInLimiter } from '../utils/rateLimiters.js';
 
 const router = express.Router();
 
-const qrCheckInLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000,
-  limit: 20,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  message: { error: 'Too many check-in attempts. Please try again later.' },
-});
+const qrCheckInLimiter = createQrCheckInLimiter();
+
+// Billing preview before checkout payment
+router.post('/billing-preview', protect, getBookingBillingPreview);
 
 // Customer creates a booking
 router.post('/', protect, createBooking);
@@ -31,15 +41,27 @@ router.post('/', protect, createBooking);
 // Customer fetches their own bookings
 router.get('/mine', protect, getUserBookings);
 
-// Restaurant fetches their bookings
+// Restaurant fetches their bookings, reviews pending approval, & confirms tables
 router.get('/restaurant', protect, authorize('restaurant'), getRestaurantBookings);
+router.post('/scan-checkin', protect, authorize('restaurant'), qrCheckInLimiter, scanBookingCheckIn);
+router.patch('/:id/accept', protect, authorize('restaurant'), acceptBooking);
+router.patch('/:id/reject', protect, authorize('restaurant'), rejectBooking);
+router.patch('/:id/confirm-table', protect, authorize('restaurant'), confirmBookingTable);
+router.patch('/:bookingId/refund', protect, authorize('restaurant'), markManualRefundCompleted);
 
-// Customer live preparation status, payment summary, remaining balance & optional reference pass QR
+// Customer live preparation status, billing tip, receipts, remaining balance & optional reference pass QR
 router.get('/:bookingId/status', protect, getBookingStatusSummary);
 router.get('/:bookingId/check-in-status', protect, getBookingStatusSummary);
+router.get('/:bookingId/preparation', protect, getBookingPreparationState);
 router.get('/:bookingId/payment', protect, getBookingPaymentSummary);
+router.post('/:id/preparation/start', protect, authorize('restaurant'), startBookingPreparation);
+router.patch('/:id/preparation/extend', protect, authorize('restaurant'), extendBookingPreparation);
+router.patch('/:id/preparation/ready', protect, authorize('restaurant'), markBookingPreparationReady);
+router.patch('/:bookingId/tip', protect, authorize('user'), updateBookingTip);
+router.get('/:bookingId/receipt', protect, getBookingReceipt);
+router.get('/:bookingId/receipt/pdf', protect, downloadBookingReceiptPdf);
 router.post('/:bookingId/pay-remaining', protect, authorize('user'), payRemainingBalance);
-router.post('/:bookingId/check-in', qrCheckInLimiter, protect, authorize('user'), checkInBooking);
+router.post('/:bookingId/check-in', protect, authorize('user'), qrCheckInLimiter, checkInBooking);
 router.get('/:bookingId/qr', protect, getBookingQR);
 router.post('/:bookingId/regenerate-qr', protect, regenerateBookingQR);
 router.post('/:bookingId/resend-qr', protect, resendBookingQR);

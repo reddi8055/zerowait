@@ -43,7 +43,7 @@ export default function Navbar() {
     window.location.reload();
   };
 
-  if (pathname === '/' || pathname === '/login') return null;
+  if (pathname === '/' || pathname === '/login' || pathname.startsWith('/restaurant-portal')) return null;
 
   return (
     <div className="fixed top-0 inset-x-0 z-40 p-4 pointer-events-none">

@@ -271,14 +271,12 @@ export async function sendWhatsAppBookingQR({
   }
 
   const caption =
-    `Hello ${recipientName}!\n\n` +
-    `Your ZeroWait booking is confirmed.\n` +
-    `Restaurant: ${restaurantName}\n` +
-    `Table: ${tableLabel}\n` +
-    `Booking reference: ${bookingId}\n` +
-    `Guests: ${numberOfPeople}\n\n` +
-    `Your restaurant will prepare your pre-ordered food according to your reservation schedule, helping reduce your waiting time.\n` +
-    `Keep this optional booking reference handy when you arrive at your table.`;
+    `🍽️ *Table Confirmed — ${restaurantName}!*\n\n` +
+    `Hello ${recipientName}!\n` +
+    `🪑 *Assigned Table:* ${tableLabel}\n` +
+    `👥 *Guests:* ${numberOfPeople}\n` +
+    `📋 *Booking Ref:* ${bookingId}\n\n` +
+    `Please show this QR code when you reach ${restaurantName}. Staff will scan it to check you in and release your pre-ordered food to the kitchen.`;
 
   try {
     if (typeof whatsappClient.isRegisteredUser === 'function') {

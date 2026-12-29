@@ -4,8 +4,8 @@ import { ChefHat, Utensils, Clock, MapPin } from 'lucide-react';
 export default function FloatingBackground() {
   const location = useLocation();
   
-  // Don't render on the home page or login page as they have their own specific backgrounds
-  if (location.pathname === '/' || location.pathname === '/login') {
+  // Don't render on the home page, login page, or dedicated SaaS restaurant portal
+  if (location.pathname === '/' || location.pathname === '/login' || location.pathname.startsWith('/restaurant-portal')) {
     return null;
   }
 

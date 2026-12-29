@@ -1,22 +1,32 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import {
   ChefHat, Clock, PlusCircle, Utensils, Settings,
   Camera, Phone, MapPin, Save, Lock, Eye, EyeOff, CheckCircle,
-  ToggleLeft, ToggleRight, Trash2, Star, Grid, MessageCircle,
-  Send, Mail, AlertCircle, CalendarCheck,
+  ToggleLeft, ToggleRight, Trash2, Grid, MessageCircle,
+  Send, Mail, AlertCircle, CalendarCheck, LayoutDashboard,
   CreditCard, RefreshCw, Sparkles, Edit3, X, Store
 } from 'lucide-react';
 import { MenuItemCard } from '@/components/ui/menu-item-card';
 import ImageUpload from '@/components/ui/ImageUpload';
+import RestaurantPortalLayout from '@/components/restaurant/RestaurantPortalLayout';
+import RestaurantOverview from '@/components/restaurant/RestaurantOverview';
+import RestaurantTablesSection from '@/components/restaurant/RestaurantTablesSection';
+import RestaurantReservationsSection from '@/components/restaurant/RestaurantReservationsSection';
+import RestaurantBillingSettingsSection from '@/components/restaurant/RestaurantBillingSettingsSection';
+import StaffQrScannerModal from '@/components/restaurant/StaffQrScannerModal';
+import PreparationTimeInput from '@/components/restaurant/PreparationTimeInput';
+import KitchenTimerControls from '@/components/restaurant/KitchenTimerControls';
+import { DashboardSkeleton } from '@/components/restaurant/DashboardPrimitives';
 import {
-  DEFAULT_RESTAURANT_COVER,
   getDefaultFoodImage,
   getMenuItemImageUrl,
-  getRestaurantCoverUrl,
-  getRestaurantLogoUrl,
   resolveImageUrl,
 } from '@/lib/utils';
+import { formatTime12h } from '@/lib/menuAvailability';
+import { getRealtimeSocket } from '@/lib/realtime';
 import { API } from '@/lib/api';
+import './RestaurantPortal.css';
 
 const formatTimeShort = (value) => {
   if (!value) return '—';
@@ -65,15 +75,8 @@ const formatPrepCountdown = (booking, nowMs) => {
   return parts.join(' • ');
 };
 
-const TABLE_STATUS_META = {
-  available: { label: 'AVAILABLE', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  reserved: { label: 'RESERVED', cls: 'bg-blue-50 text-blue-700 border-blue-200' },
-  occupied: { label: 'OCCUPIED', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
-  cleaning: { label: 'CLEANING', cls: 'bg-purple-50 text-purple-700 border-purple-200' },
-  unavailable: { label: 'UNAVAILABLE', cls: 'bg-red-50 text-red-700 border-red-200' },
-};
-
 export default function RestaurantDashboard() {
+  const navigate = useNavigate();
   const [restaurant, setRestaurant] = useState(null);
   const [menuItems, setMenuItems] = useState([]);
   const [bookings, setBookings] = useState([]);
@@ -83,10 +86,11 @@ export default function RestaurantDashboard() {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [statusError, setStatusError] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+  const [loadError, setLoadError] = useState('');
   const [refreshError, setRefreshError] = useState('');
   const [busyBookingId, setBusyBookingId] = useState(null);
   const [tableBusyId, setTableBusyId] = useState(null);
-  const [tableQrModal, setTableQrModal] = useState(null);
+  const [scannerOpen, setScannerOpen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const pollInFlightRef = useRef(false);
 
@@ -97,14 +101,18 @@ export default function RestaurantDashboard() {
     category: 'main',
     price: '',
     originalPrice: '',
-    prepTime: 20,
+    prepTime: 15,
     isVegetarian: true,
     quantity: '1 Portion',
     isAvailable: true,
+    scheduleEnabled: false,
+    availableFrom: '12:00',
+    availableTo: '15:00',
   });
   const [newItemImageFile, setNewItemImageFile] = useState(null);
   const [menuUploadKey, setMenuUploadKey] = useState(0);
   const [isAdding, setIsAdding] = useState(false);
+  const [togglingMenuId, setTogglingMenuId] = useState(null);
   const [menuMsg, setMenuMsg] = useState('');
   const [menuError, setMenuError] = useState('');
 
@@ -166,6 +174,7 @@ export default function RestaurantDashboard() {
       if (restRes.ok) {
         const r = await restRes.json();
         setRestaurant(r);
+        setLoadError('');
         if (!background) {
           setProfile({
             name: r.name || '',
@@ -176,6 +185,9 @@ export default function RestaurantDashboard() {
             description: r.description || '',
           });
         }
+      } else if (!background) {
+        const errData = await restRes.json().catch(() => ({}));
+        setLoadError(errData.error || 'Could not load restaurant data. Please try again.');
       }
       if (menuRes.ok) {
         const m = await menuRes.json();
@@ -200,6 +212,7 @@ export default function RestaurantDashboard() {
         setRefreshError('Background live sync paused — retrying automatically.');
       } else {
         console.error(err);
+        setLoadError('Unable to reach the server to load your restaurant data.');
       }
     } finally {
       if (background) pollInFlightRef.current = false;
@@ -216,12 +229,44 @@ export default function RestaurantDashboard() {
     return () => { active = false; };
   }, [fetchAll]);
 
-  // Lightweight live dashboard & table status polling (12s)
+  // Live dashboard, new order notification & table status polling (3.5s) + real-time Socket.IO sync
   useEffect(() => {
     const id = setInterval(() => {
       fetchAll({ background: true });
-    }, 12000);
+    }, 3500);
     return () => clearInterval(id);
+  }, [fetchAll]);
+
+  useEffect(() => {
+    const socket = getRealtimeSocket();
+    if (!socket) return undefined;
+
+    const subscribe = () => {
+      socket.emit('restaurant:subscribe');
+    };
+    const onLiveUpdate = () => {
+      fetchAll({ background: true });
+    };
+
+    socket.on('connect', subscribe);
+    socket.on('order:preparation-started', onLiveUpdate);
+    socket.on('order:preparation-time-extended', onLiveUpdate);
+    socket.on('order:ready', onLiveUpdate);
+    socket.on('order:served', onLiveUpdate);
+    socket.on('order:status-updated', onLiveUpdate);
+
+    if (socket.connected) {
+      subscribe();
+    }
+
+    return () => {
+      socket.off('connect', subscribe);
+      socket.off('order:preparation-started', onLiveUpdate);
+      socket.off('order:preparation-time-extended', onLiveUpdate);
+      socket.off('order:ready', onLiveUpdate);
+      socket.off('order:served', onLiveUpdate);
+      socket.off('order:status-updated', onLiveUpdate);
+    };
   }, [fetchAll]);
 
   // Poll WhatsApp status — fast (3s) while waiting for QR/auth, slower (15s) once ready
@@ -285,8 +330,117 @@ export default function RestaurantDashboard() {
     }
   };
 
-  const confirmCounterPayment = async (id, completeReservation = false) => {
-    if (busyBookingId) return;
+  const applyUpdatedBookingLocally = (updatedBooking) => {
+    if (!updatedBooking?._id) return;
+    setBookings((prev) => prev.map((b) => (b._id === updatedBooking._id ? { ...b, ...updatedBooking } : b)));
+    setKitchenQueue((prev) => {
+      const exists = prev.some((b) => b._id === updatedBooking._id);
+      if (exists) {
+        return prev.map((b) => (b._id === updatedBooking._id ? { ...b, ...updatedBooking } : b));
+      }
+      return [...prev, updatedBooking];
+    });
+  };
+
+  const handleStartPreparation = async (id, estimatedMinutes) => {
+    if (busyBookingId) return { ok: false, error: 'Another action is in progress.' };
+    setBusyBookingId(id);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurant/orders/${id}/preparation/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(estimatedMinutes !== undefined ? { estimatedMinutes } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.booking) applyUpdatedBookingLocally(data.booking);
+        setStatusMsg(data.message || 'Kitchen preparation timer started.');
+        fetchAll({ background: true });
+        return { ok: true, data };
+      }
+      const errMsg = data.error || 'Could not start kitchen preparation.';
+      setStatusError(errMsg);
+      return { ok: false, error: errMsg };
+    } catch {
+      const errMsg = 'Network error while starting preparation.';
+      setStatusError(errMsg);
+      return { ok: false, error: errMsg };
+    } finally {
+      setBusyBookingId(null);
+    }
+  };
+
+  const handleExtendPreparation = async (id, additionalMinutes, reason = '') => {
+    if (busyBookingId) return { ok: false, error: 'Another action is in progress.' };
+    setBusyBookingId(id);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurant/orders/${id}/preparation/extend`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ additionalMinutes, reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.booking) applyUpdatedBookingLocally(data.booking);
+        setStatusMsg(data.message || `Added +${additionalMinutes} minutes.`);
+        fetchAll({ background: true });
+        return { ok: true, data };
+      }
+      const errMsg = data.error || 'Could not extend preparation time.';
+      setStatusError(errMsg);
+      return { ok: false, error: errMsg };
+    } catch {
+      const errMsg = 'Network error while extending preparation time.';
+      setStatusError(errMsg);
+      return { ok: false, error: errMsg };
+    } finally {
+      setBusyBookingId(null);
+    }
+  };
+
+  const handleMarkPreparationReady = async (id) => {
+    if (busyBookingId) return { ok: false, error: 'Another action is in progress.' };
+    setBusyBookingId(id);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurant/orders/${id}/preparation/ready`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.booking) applyUpdatedBookingLocally(data.booking);
+        setStatusMsg(data.message || 'Order marked Ready to Serve.');
+        fetchAll({ background: true });
+        return { ok: true, data };
+      }
+      const errMsg = data.error || 'Could not mark order ready.';
+      setStatusError(errMsg);
+      return { ok: false, error: errMsg };
+    } catch {
+      const errMsg = 'Network error while marking ready.';
+      setStatusError(errMsg);
+      return { ok: false, error: errMsg };
+    } finally {
+      setBusyBookingId(null);
+    }
+  };
+
+  const confirmCounterPayment = async (
+    id,
+    completeReservation = false,
+    paymentMethod = 'cash_collected',
+    collectedAmount = undefined
+  ) => {
+    if (busyBookingId) return false;
     setBusyBookingId(id);
     setStatusError('');
     setStatusMsg('');
@@ -295,17 +449,107 @@ export default function RestaurantDashboard() {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ completeReservation }),
+        body: JSON.stringify({
+          completeReservation,
+          paymentMethod,
+          ...(collectedAmount !== undefined ? { collectedAmount } : {}),
+        }),
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        setStatusMsg(data.message || 'Counter payment recorded.');
+        setStatusMsg(data.message || 'Final settlement recorded.');
         await fetchAll();
-      } else {
-        setStatusError(data.error || 'Could not confirm counter payment.');
+        return true;
       }
+      setStatusError(data.error || 'Could not confirm payment.');
+      return false;
     } catch {
-      setStatusError('Network error while confirming counter payment.');
+      setStatusError('Network error while confirming payment.');
+      return false;
+    } finally {
+      setBusyBookingId(null);
+    }
+  };
+
+  const handleAcceptBooking = async (bookingId, tableIds) => {
+    if (busyBookingId) return false;
+    setBusyBookingId(bookingId);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurant/orders/${bookingId}/accept`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(Array.isArray(tableIds) && tableIds.length > 0 ? { tableIds } : {}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setStatusMsg(data.message || 'Reservation accepted and kitchen unlocked.');
+        await fetchAll();
+        return true;
+      }
+      setStatusError(data.error || 'Could not accept reservation.');
+      return false;
+    } catch {
+      setStatusError('Network error while accepting reservation.');
+      return false;
+    } finally {
+      setBusyBookingId(null);
+    }
+  };
+
+  const handleRejectBooking = async (bookingId, reason) => {
+    if (busyBookingId) return false;
+    setBusyBookingId(bookingId);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurant/orders/${bookingId}/reject`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setStatusMsg(data.message || 'Reservation rejected and tables released.');
+        await fetchAll();
+        return true;
+      }
+      setStatusError(data.error || 'Could not reject reservation.');
+      return false;
+    } catch {
+      setStatusError('Network error while rejecting reservation.');
+      return false;
+    } finally {
+      setBusyBookingId(null);
+    }
+  };
+
+  const handleMarkManualRefund = async (bookingId) => {
+    if (busyBookingId) return false;
+    setBusyBookingId(bookingId);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurant/orders/${bookingId}/refund`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setStatusMsg(data.message || 'Manual refund recorded.');
+        await fetchAll();
+        return true;
+      }
+      setStatusError(data.error || 'Could not record manual refund.');
+      return false;
+    } catch {
+      setStatusError('Network error while updating refund status.');
+      return false;
     } finally {
       setBusyBookingId(null);
     }
@@ -364,46 +608,151 @@ export default function RestaurantDashboard() {
   };
 
   const updateCapacity = async (delta) => {
+    setStatusError('');
+    setStatusMsg('');
     const newCapacity = Math.max(0, (restaurant.capacity || 0) + delta);
-    const res = await fetch(`${API}/api/restaurants/mine`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ capacity: newCapacity })
-    });
-    if (res.ok) setRestaurant(await res.json());
-  };
-
-  const updateIndividualTable = async (tableId, delta) => {
-    const table = tables.find(t => t._id === tableId);
-    if (!table) return;
-    const newSeats = Math.max(1, table.seats + delta);
-    
-    // Optimistic update
-    setTables(prev => prev.map(t => t._id === tableId ? { ...t, seats: newSeats } : t));
-    
     try {
-      await fetch(`${API}/api/restaurants/mine/tables/${tableId}`, {
+      const res = await fetch(`${API}/api/restaurants/mine`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         credentials: 'include',
-        body: JSON.stringify({ seats: newSeats })
+        body: JSON.stringify({ capacity: newCapacity })
       });
-    } catch (err) {
-      console.error(err);
-      fetchAll(); // Revert on failure
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setRestaurant(data);
+        await fetchAll({ background: true });
+      } else {
+        setStatusError(data.error || 'Could not update table count.');
+      }
+    } catch {
+      setStatusError('Network error while updating table count.');
+    }
+  };
+
+  const handleCreateTable = async ({ tableName, seats }) => {
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurants/mine/tables`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ tableName, seats }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Could not create table.' };
+      }
+      await fetchAll({ background: true });
+      return { ok: true, message: data.message || `${tableName} added.` };
+    } catch {
+      return { ok: false, error: 'Network error while creating table.' };
+    }
+  };
+
+  const handleUpdateTable = async (tableId, payload) => {
+    if (tableBusyId) return { ok: false, error: 'Another table update is in progress.' };
+    setTableBusyId(tableId);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurants/mine/tables/${tableId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatusError(data.error || 'Could not update table.');
+        return { ok: false, error: data.error || 'Could not update table.' };
+      }
+      setTables((prev) => prev.map((t) => (t._id === tableId ? { ...t, ...data } : t)));
+      setStatusMsg(`Updated ${data.tableName || 'table'} (${data.seats} chairs).`);
+      await fetchAll({ background: true });
+      return { ok: true, table: data };
+    } catch {
+      setStatusError('Network error while updating table.');
+      return { ok: false, error: 'Network error while updating table.' };
+    } finally {
+      setTableBusyId(null);
+    }
+  };
+
+  const handleDeleteTable = async (tableId) => {
+    if (tableBusyId) return { ok: false, error: 'Another table update is in progress.' };
+    setTableBusyId(tableId);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurants/mine/tables/${tableId}`, {
+        method: 'DELETE',
+        credentials: 'include',
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Could not delete table.' };
+      }
+      setStatusMsg(data.message || 'Table deleted.');
+      await fetchAll({ background: true });
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error while deleting table.' };
+    } finally {
+      setTableBusyId(null);
+    }
+  };
+
+  const handleConfirmTable = async (bookingId, tableIds) => {
+    if (busyBookingId) return false;
+    setBusyBookingId(bookingId);
+    setStatusError('');
+    setStatusMsg('');
+    try {
+      const res = await fetch(`${API}/api/restaurants/orders/${bookingId}/confirm-table`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ tableIds }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setStatusMsg(data.message || 'Table confirmed and sent to customer.');
+        await fetchAll({ background: true });
+        return true;
+      }
+      setStatusError(data.error || 'Could not confirm table assignment.');
+      return false;
+    } catch {
+      setStatusError('Network error while confirming table assignment.');
+      return false;
+    } finally {
+      setBusyBookingId(null);
     }
   };
 
   const updateSeatsPerTable = async (delta) => {
+    setStatusError('');
+    setStatusMsg('');
     const newSeats = Math.max(1, (restaurant.seatsPerTable || 4) + delta);
-    const res = await fetch(`${API}/api/restaurants/mine`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify({ seatsPerTable: newSeats })
-    });
-    if (res.ok) setRestaurant(await res.json());
+    try {
+      const res = await fetch(`${API}/api/restaurants/mine`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ seatsPerTable: newSeats })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        setRestaurant(data);
+        await fetchAll({ background: true });
+      } else {
+        setStatusError(data.error || 'Could not update default chairs.');
+      }
+    } catch {
+      setStatusError('Network error while updating chairs.');
+    }
   };
 
   const handleAddItem = async (e) => {
@@ -422,12 +771,25 @@ export default function RestaurantDashboard() {
         'originalPrice',
         String(newItem.originalPrice ? parseFloat(newItem.originalPrice) : parseFloat(newItem.price))
       );
-      const prep = parseInt(newItem.prepTime, 10) || 20;
+      const prep = Number(newItem.prepTime);
+      if (!Number.isInteger(prep) || prep < 1 || prep > 180) {
+        setMenuError('Preparation time must be a whole number between 1 and 180 minutes.');
+        setIsAdding(false);
+        return;
+      }
       fd.append('prepTime', String(prep));
       fd.append('preparationTimeMinutes', String(prep));
       fd.append('isVegetarian', String(Boolean(newItem.isVegetarian)));
       fd.append('quantity', newItem.quantity || '1 Portion');
       fd.append('isAvailable', String(newItem.isAvailable !== false));
+      fd.append(
+        'availabilitySchedule',
+        JSON.stringify({
+          enabled: Boolean(newItem.scheduleEnabled),
+          startTime: newItem.scheduleEnabled ? newItem.availableFrom : '',
+          endTime: newItem.scheduleEnabled ? newItem.availableTo : '',
+        })
+      );
       if (newItemImageFile) {
         fd.append('image', newItemImageFile);
       }
@@ -445,10 +807,13 @@ export default function RestaurantDashboard() {
           category: 'main',
           price: '',
           originalPrice: '',
-          prepTime: 20,
+          prepTime: 15,
           isVegetarian: true,
           quantity: '1 Portion',
           isAvailable: true,
+          scheduleEnabled: false,
+          availableFrom: '12:00',
+          availableTo: '15:00',
         });
         setNewItemImageFile(null);
         setMenuUploadKey((k) => k + 1);
@@ -476,11 +841,42 @@ export default function RestaurantDashboard() {
       category: item.category || 'main',
       price: item.price ?? '',
       originalPrice: item.originalPrice ?? '',
-      prepTime: item.prepTime || 20,
+      prepTime: item.preparationTimeMinutes || item.prepTime || 15,
       isVegetarian: item.isVegetarian !== undefined ? item.isVegetarian : true,
       quantity: item.quantity || '1 Portion',
       isAvailable: item.isAvailable !== undefined ? item.isAvailable : true,
+      scheduleEnabled: Boolean(item.availabilitySchedule?.enabled),
+      availableFrom: item.availabilitySchedule?.startTime || '12:00',
+      availableTo: item.availabilitySchedule?.endTime || '15:00',
     });
+  };
+
+  const handleToggleDishSoldOut = async (item) => {
+    if (togglingMenuId) return;
+    setTogglingMenuId(item._id);
+    setMenuMsg('');
+    setMenuError('');
+    try {
+      const nextAvail = item.isAvailable === false;
+      const res = await fetch(`${API}/api/menu/${item._id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ isAvailable: nextAvail }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setMenuError(data.error || 'Could not update item stock status.');
+      } else {
+        setMenuMsg(nextAvail ? `✅ "${item.name}" marked Available.` : `⚠️ "${item.name}" marked Sold Out.`);
+        await fetchAll();
+        setTimeout(() => setMenuMsg(''), 3000);
+      }
+    } catch {
+      setMenuError('Network error while updating item stock status.');
+    } finally {
+      setTogglingMenuId(null);
+    }
   };
 
   const handleSaveDishEdit = async (e) => {
@@ -498,12 +894,25 @@ export default function RestaurantDashboard() {
         'originalPrice',
         String(editDishForm.originalPrice ? parseFloat(editDishForm.originalPrice) : parseFloat(editDishForm.price))
       );
-      const prep = parseInt(editDishForm.prepTime, 10) || 20;
+      const prep = Number(editDishForm.prepTime);
+      if (!Number.isInteger(prep) || prep < 1 || prep > 180) {
+        setEditDishError('Preparation time must be a whole number between 1 and 180 minutes.');
+        setSavingDish(false);
+        return;
+      }
       fd.append('prepTime', String(prep));
       fd.append('preparationTimeMinutes', String(prep));
       fd.append('isVegetarian', String(Boolean(editDishForm.isVegetarian)));
       fd.append('isAvailable', String(Boolean(editDishForm.isAvailable)));
       fd.append('quantity', editDishForm.quantity || '1 Portion');
+      fd.append(
+        'availabilitySchedule',
+        JSON.stringify({
+          enabled: Boolean(editDishForm.scheduleEnabled),
+          startTime: editDishForm.scheduleEnabled ? editDishForm.availableFrom : '',
+          endTime: editDishForm.scheduleEnabled ? editDishForm.availableTo : '',
+        })
+      );
       if (editDishFile) {
         fd.append('image', editDishFile);
       }
@@ -741,14 +1150,20 @@ export default function RestaurantDashboard() {
     }
   };
 
-  if (loading) return (
-    <div className="min-h-[60vh] flex items-center justify-center">
-      <div className="text-center space-y-4">
-        <div className="w-16 h-16 border-4 border-primary border-t-transparent rounded-full animate-spin mx-auto"></div>
-        <p className="font-semibold text-gray-500">Loading your dashboard...</p>
-      </div>
-    </div>
-  );
+  const handleLogout = async () => {
+    try {
+      await fetch(`${API}/api/auth/logout`, { credentials: 'include', method: 'POST' });
+    } catch {
+      // ignore network error during logout redirect
+    }
+    navigate('/');
+    window.location.reload();
+  };
+
+  const handleNavigateSection = (tabId) => {
+    setActiveTab(tabId);
+    fetchAll({ background: true });
+  };
 
   const handleSendQuickReply = async () => {
     if (!selectedBooking || !quickMsg.trim()) return;
@@ -795,14 +1210,19 @@ export default function RestaurantDashboard() {
     if (res.ok) setRestaurant(await res.json());
   };
 
-  const tabs = [
-    { id: 'dashboard', label: 'Kitchen & Overview', icon: ChefHat },
-    { id: 'reservations', label: 'Reservations & Payments', icon: CalendarCheck },
-    { id: 'tables', label: 'Tables', icon: Grid },
-    { id: 'menu', label: 'Menu', icon: Utensils },
-    { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle, badge: waStatus },
-    { id: 'settings', label: 'Settings', icon: Settings },
-  ];
+  const formatAssignedTables = (bk) => {
+    if (bk?.tableDisplayLabel) return bk.tableDisplayLabel;
+    if (Array.isArray(bk?.assignedTables) && bk.assignedTables.length > 0) {
+      return bk.assignedTables.map((t) => t.tableName).filter(Boolean).join(' + ');
+    }
+    if (Array.isArray(bk?.tableIds) && bk.tableIds.length > 0) {
+      return bk.tableIds.map((t) => t.tableName).filter(Boolean).join(' + ');
+    }
+    if (Array.isArray(bk?.tableSnapshots) && bk.tableSnapshots.length > 0) {
+      return bk.tableSnapshots.map((t) => t.tableName).filter(Boolean).join(' + ');
+    }
+    return '';
+  };
 
   // Single source of truth partitioning across Kitchen Display categories
   const dueForPrepOrders = kitchenQueue.filter(
@@ -821,123 +1241,122 @@ export default function RestaurantDashboard() {
     (b) => (b.status === 'served' || b.kitchenStatus === 'served') && b.status !== 'completed'
   );
   const completedOrders = bookings.filter((b) => b.status === 'completed');
-  const cancelledOrders = bookings.filter((b) => b.status === 'cancelled');
-  const awaitingArrivalOrders = bookings.filter(
-    (b) => b.status === 'confirmed'
-      && b.checkInStatus !== 'checked_in'
+  const pendingApprovalOrders = bookings.filter(
+    (b) => b.approvalStatus === 'pending'
+      && b.status !== 'cancelled'
       && Array.isArray(b.items)
       && b.items.length > 0
   );
+  const pendingApprovalCount = bookings.filter(
+    (b) => b.approvalStatus === 'pending' && b.status !== 'cancelled'
+  ).length;
+
+  const activeKitchenCount =
+    dueForPrepOrders.length +
+    upcomingKitchenOrders.length +
+    preparingOrders.length +
+    readyOrders.length;
+
+  const navItems = [
+    { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    {
+      id: 'reservations',
+      label: 'Reservations',
+      icon: CalendarCheck,
+      count: pendingApprovalCount > 0
+        ? pendingApprovalCount
+        : bookings.filter((b) => ['confirmed', 'preparing', 'ready', 'served'].includes(b.status)).length,
+    },
+    { id: 'kitchen', label: 'Kitchen', icon: ChefHat, count: activeKitchenCount },
+    { id: 'menu', label: 'Menu Management', icon: Utensils },
+    { id: 'tables', label: 'Tables', icon: Grid },
+    { id: 'billing', label: 'Billing Settings', icon: CreditCard },
+    { id: 'profile', label: 'Restaurant Profile', icon: Store },
+    { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
+    { id: 'settings', label: 'Settings', icon: Settings },
+  ];
+
+  const HEADER_META = {
+    dashboard: {
+      title: 'Dashboard',
+      subtitle: "Here's what's happening at your restaurant today.",
+    },
+    reservations: {
+      title: 'Reservations',
+      subtitle: 'Approve or reject incoming requests, manage tables, settle balances, and download receipts.',
+    },
+    kitchen: {
+      title: 'Kitchen',
+      subtitle: 'Accepted advance pre-orders appear automatically for cooking — no QR scan required.',
+    },
+    menu: {
+      title: 'Menu Management',
+      subtitle: 'Create dishes, manage availability, and upload food photography.',
+    },
+    tables: {
+      title: 'Tables',
+      subtitle: 'Monitor live table status and chair capacities across your dining floor.',
+    },
+    billing: {
+      title: 'Billing Settings',
+      subtitle: 'Configure optional GST, service charges, custom fees, and customer tipping.',
+    },
+    profile: {
+      title: 'Restaurant Profile',
+      subtitle: 'Customize your cover photo, restaurant logo, address, and opening hours.',
+    },
+    whatsapp: {
+      title: 'WhatsApp',
+      subtitle: 'Check connection state and send quick updates to customers with active bookings.',
+    },
+    settings: {
+      title: 'Settings',
+      subtitle: 'Update your account password and customer notification preferences.',
+    },
+  };
+
+  const activeHeader = HEADER_META[activeTab] || HEADER_META.dashboard;
 
   return (
-    <div className="space-y-6 pb-16">
-
-      {/* ── WELCOME BANNER ── */}
-      <div className="relative rounded-3xl overflow-hidden" style={{ minHeight: '200px' }}>
-        <img
-          src={getRestaurantCoverUrl(restaurant)}
-          alt={restaurant?.name || 'Restaurant cover'}
-          onError={(e) => {
-            if (!e.currentTarget.src.endsWith(DEFAULT_RESTAURANT_COVER)) {
-              e.currentTarget.src = DEFAULT_RESTAURANT_COVER;
-            }
-          }}
-          className="absolute inset-0 w-full h-full object-cover"
-          referrerPolicy="no-referrer"
+    <RestaurantPortalLayout
+      navItems={navItems}
+      activeTab={activeTab}
+      onSelectTab={handleNavigateSection}
+      headerTitle={activeHeader.title}
+      headerSubtitle={activeHeader.subtitle}
+      restaurant={restaurant}
+      waStatus={waStatus}
+      onToggleOpen={toggleOpen}
+      onRefresh={() => fetchAll()}
+      onLogout={handleLogout}
+    >
+      {/* ── DASHBOARD OVERVIEW TAB ── */}
+      {activeTab === 'dashboard' && (
+        <RestaurantOverview
+          restaurant={restaurant}
+          bookings={bookings}
+          kitchenQueue={kitchenQueue}
+          tables={tables}
+          loading={loading}
+          loadError={loadError}
+          refreshError={refreshError}
+          onRetry={() => fetchAll()}
+          onNavigate={handleNavigateSection}
+          onUpdateWaitTime={updateWaitTime}
         />
-        <div className="absolute inset-0 bg-black/50 backdrop-blur-[1px]" />
-        <div className="relative z-10 p-8 flex flex-wrap items-end justify-between gap-4 h-full" style={{ minHeight: '200px' }}>
-          <div className="flex items-center gap-4">
-            {getRestaurantLogoUrl(restaurant) ? (
-              <img
-                src={getRestaurantLogoUrl(restaurant)}
-                alt={`${restaurant?.name || 'Restaurant'} logo`}
-                className="w-16 h-16 md:w-20 md:h-20 rounded-2xl object-cover border-2 border-white shadow-lg bg-white shrink-0"
-                referrerPolicy="no-referrer"
-              />
-            ) : (
-              <div className="w-16 h-16 md:w-20 md:h-20 rounded-2xl bg-white/90 text-primary border-2 border-white shadow-lg flex items-center justify-center shrink-0">
-                <Store size={30} />
-              </div>
-            )}
-            <div>
-              <p className="text-orange-200 text-sm font-semibold uppercase tracking-widest mb-1">Welcome back 👋</p>
-              <h1 className="text-3xl md:text-5xl font-black text-white drop-shadow-lg">
-                {restaurant?.name || 'Your Restaurant'}
-              </h1>
-              <p className="text-orange-100 mt-1 font-medium">
-                {restaurant?.cuisineType} Cuisine
-                {restaurant?.address && ` • ${restaurant.address}`}
-              </p>
-            </div>
-          </div>
-          <div className="flex flex-col items-end gap-2">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveTab('settings')}
-                className="flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/90 text-gray-800 hover:bg-white font-bold text-xs shadow transition-colors"
-              >
-                <Camera size={14} /> Appearance
-              </button>
-              <button
-                onClick={toggleOpen}
-                className={`flex items-center gap-2 px-5 py-2 rounded-full font-bold text-sm shadow-lg transition-all hover:scale-105 ${
-                  restaurant?.isOpen
-                    ? 'bg-green-400 text-green-900'
-                    : 'bg-red-400 text-red-900'
-                }`}
-              >
-                {restaurant?.isOpen ? <ToggleRight size={18} /> : <ToggleLeft size={18} />}
-                {restaurant?.isOpen ? 'OPEN' : 'CLOSED'}
-              </button>
-            </div>
-            <div className="flex items-center gap-1 text-yellow-300 font-bold">
-              <Star size={14} fill="currentColor" />
-              <span className="text-sm">{restaurant?.rating?.toFixed(1) || '5.0'} Rating</span>
-            </div>
+      )}
+
+      {loading && activeTab !== 'dashboard' && (
+        <div className="space-y-6">
+          <DashboardSkeleton variant="stats" count={4} />
+          <div className="rp-card p-6">
+            <DashboardSkeleton variant="rows" count={4} />
           </div>
         </div>
-      </div>
+      )}
 
-      {/* ── TABS ── */}
-      <div className="flex gap-2 p-1 bg-gray-100 rounded-2xl w-fit">
-        {tabs.map(tab => (
-          <button
-            key={tab.id}
-            onClick={() => {
-              setActiveTab(tab.id);
-              fetchAll({ background: true });
-            }}
-            className={`relative flex items-center gap-2 px-5 py-2.5 rounded-xl font-semibold text-sm transition-all ${
-              activeTab === tab.id
-                ? 'bg-white shadow-md text-primary'
-                : 'text-gray-500 hover:text-gray-700'
-            }`}
-          >
-            <tab.icon size={16} />
-            {tab.label}
-            {/* WhatsApp connection status badge on the tab */}
-            {tab.badge !== undefined && (
-              <span
-                title={tab.badge === 'ready' ? 'WhatsApp Connected' : tab.badge === 'authenticated' ? 'WhatsApp Authenticating' : 'WhatsApp Disconnected'}
-                className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${
-                  tab.badge === 'ready'
-                    ? 'bg-green-500 shadow-[0_0_6px_2px_rgba(34,197,94,0.5)]'
-                    : tab.badge === 'authenticated'
-                    ? 'bg-blue-500 shadow-[0_0_6px_2px_rgba(59,130,246,0.5)]'
-                    : tab.badge === 'qr'
-                    ? 'bg-yellow-500 shadow-[0_0_6px_2px_rgba(234,179,8,0.5)]'
-                    : 'bg-gray-400'
-                }`}
-              />
-            )}
-          </button>
-        ))}
-      </div>
-
-      {/* ── DASHBOARD TAB ── */}
-      {activeTab === 'dashboard' && (
+      {/* ── KITCHEN TAB (PRESERVED FULL KDS & SERVICE CONTROLS) ── */}
+      {!loading && activeTab === 'kitchen' && (
         <div className="space-y-6">
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
             {/* Wait Time */}
@@ -1064,51 +1483,74 @@ export default function RestaurantDashboard() {
                   <ChefHat className="text-primary" size={24} /> Kitchen Display System (Advance Prep)
                 </h2>
                 <p className="text-xs text-gray-500 mt-0.5">
-                  Pre-orders enter only after customer table check-in. Awaiting-arrival bookings remain outside the active kitchen.
+                  Accepted reservation pre-orders flow directly into your Kitchen Queue for scheduled advance cooking.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setActiveTab('tables')}
-                className="inline-flex items-center gap-1.5 text-xs font-bold px-3.5 py-2 rounded-xl bg-slate-900 text-white hover:bg-primary transition-colors"
-              >
-                <Grid size={14} /> Live Table Status
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {pendingApprovalCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('reservations')}
+                    className="inline-flex items-center gap-1.5 text-xs font-bold px-3.5 py-2 rounded-xl bg-amber-100 text-amber-900 border border-amber-300 hover:bg-amber-200 transition-colors"
+                  >
+                    <CalendarCheck size={14} /> {pendingApprovalCount} Pending Approval
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('tables')}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold px-3.5 py-2 rounded-xl bg-slate-900 text-white hover:bg-primary transition-colors"
+                >
+                  <Grid size={14} /> Live Table Status
+                </button>
+              </div>
             </div>
 
-            {kitchenQueue.length === 0 && servedOrders.length === 0 && awaitingArrivalOrders.length === 0 ? (
+            {kitchenQueue.length === 0 && servedOrders.length === 0 && pendingApprovalOrders.length === 0 ? (
               <div className="text-center py-10 text-gray-400 bg-gray-50 rounded-2xl border border-dashed border-gray-200">
                 <ChefHat size={40} className="mx-auto mb-3 opacity-30" />
                 <p className="font-semibold">No active food preparation orders right now.</p>
-                <p className="text-sm mt-1">Checked-in customer pre-orders will appear here after arrival.</p>
+                <p className="text-sm mt-1">Accepted customer pre-orders will appear here automatically.</p>
               </div>
             ) : (
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                {/* Awaiting arrival is kept outside the active kitchen queue */}
-                <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-2xl p-4">
+                {/* Pending restaurant approval requests stay locked until owner accepts */}
+                {pendingApprovalOrders.length > 0 && (
+                <div className="space-y-3 bg-amber-50/70 border border-amber-200 rounded-2xl p-4">
                   <div className="flex items-center justify-between">
-                    <h3 className="font-black text-slate-800 flex items-center gap-2 text-base">
-                      <CalendarCheck className="text-slate-600" size={18} /> Awaiting Customer Arrival ({awaitingArrivalOrders.length})
+                    <h3 className="font-black text-amber-900 flex items-center gap-2 text-base">
+                      <CalendarCheck className="text-amber-600" size={18} /> Pending Approval ({pendingApprovalOrders.length})
                     </h3>
-                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700">No kitchen release</span>
+                    <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-200 text-amber-900">On hold until accepted</span>
                   </div>
-                  {awaitingArrivalOrders.length === 0 ? (
-                    <p className="text-xs text-slate-500 italic py-4 text-center">No pre-orders are awaiting arrival.</p>
-                  ) : awaitingArrivalOrders.map((booking) => (
-                    <div key={booking._id} className="bg-white border border-slate-200 rounded-xl p-4 shadow-sm">
-                      <h4 className="font-bold text-gray-900">
-                        {booking.recipient?.name || booking.customerName || 'Guest'}
-                      </h4>
-                      <p className="text-xs text-slate-600 mt-1">
-                        {booking.tableIds?.map((t) => t.tableName).join(', ') || 'Table TBD'} •
-                        {' '}{formatDateTimeShort(booking.reservationStart || booking.bookingTime)}
-                      </p>
-                      <p className="text-[11px] font-semibold text-slate-500 mt-2">
-                        Kitchen locked until successful table check-in.
+                  {pendingApprovalOrders.map((booking) => (
+                    <div key={booking._id} className="bg-white border border-amber-200 rounded-xl p-4 shadow-sm space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <h4 className="font-bold text-gray-900">
+                            {booking.recipient?.name || booking.customerName || 'Guest'}
+                          </h4>
+                          <p className="text-xs text-slate-600 mt-1">
+                            {formatAssignedTables(booking) || 'Needs table selection'} •
+                            {' '}{formatDateTimeShort(booking.reservationStart || booking.bookingTime)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleAcceptBooking(booking._id)}
+                          disabled={busyBookingId === booking._id}
+                          className="text-[11px] font-bold px-2.5 py-1.5 rounded-lg bg-[#16A34A] text-white hover:bg-[#15803D] shrink-0 disabled:opacity-50"
+                        >
+                          Accept Now
+                        </button>
+                      </div>
+                      <p className="text-[11px] font-semibold text-amber-800">
+                        Accept or reject this request in Reservations to unlock kitchen preparation.
                       </p>
                     </div>
                   ))}
                 </div>
+                )}
 
                 {/* 1. DUE FOR PREPARATION */}
                 <div className="space-y-3 bg-orange-50/60 border-2 border-orange-300 rounded-2xl p-4">
@@ -1128,7 +1570,7 @@ export default function RestaurantDashboard() {
                             {booking.recipient?.name || booking.customerName} <span className="text-xs text-gray-500 font-normal">({booking.numberOfPeople} Guests)</span>
                           </h4>
                           <p className="text-xs font-bold text-orange-700 mt-0.5">
-                            {booking.tableIds?.map((t) => t.tableName).join(', ') || 'Table TBD'} • Arrival: {formatTimeShort(booking.reservationStart || booking.bookingTime)}
+                            {formatAssignedTables(booking) || 'Table TBD'} • Arrival: {formatTimeShort(booking.reservationStart || booking.bookingTime)}
                           </p>
                           <p className="text-[11px] font-semibold text-red-600 mt-0.5">{formatPrepCountdown(booking, nowMs)}</p>
                         </div>
@@ -1149,24 +1591,14 @@ export default function RestaurantDashboard() {
                           Note: {booking.specialInstructions}
                         </p>
                       )}
-                      <div className="flex gap-2 pt-1">
-                        <button
-                          type="button"
-                          disabled={busyBookingId === booking._id}
-                          onClick={() => updateBookingStatus(booking._id, 'preparing')}
-                          className="flex-1 text-xs font-bold px-3 py-2 bg-orange-600 text-white rounded-lg hover:bg-orange-700 transition-colors disabled:opacity-50"
-                        >
-                          Start Preparing
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyBookingId === booking._id}
-                          onClick={() => updateBookingStatus(booking._id, 'cancelled')}
-                          className="text-xs font-bold px-3 py-2 bg-red-50 text-red-600 rounded-lg hover:bg-red-100 transition-colors disabled:opacity-50"
-                        >
-                          Cancel
-                        </button>
-                      </div>
+                      <KitchenTimerControls
+                        booking={booking}
+                        mode="scheduled"
+                        startButtonLabel="Start Preparing"
+                        busy={busyBookingId === booking._id}
+                        onStartPreparation={handleStartPreparation}
+                        onCancel={(bId) => updateBookingStatus(bId, 'cancelled')}
+                      />
                     </div>
                   ))}
                 </div>
@@ -1189,7 +1621,7 @@ export default function RestaurantDashboard() {
                             {booking.recipient?.name || booking.customerName} <span className="text-xs text-gray-500 font-normal">({booking.numberOfPeople} Guests)</span>
                           </h4>
                           <p className="text-xs font-semibold text-gray-700 mt-0.5">
-                            {booking.tableIds?.map((t) => t.tableName).join(', ') || 'Table TBD'} • {formatDateTimeShort(booking.reservationStart || booking.bookingTime)}
+                            {formatAssignedTables(booking) || 'Table TBD'} • {formatDateTimeShort(booking.reservationStart || booking.bookingTime)}
                           </p>
                           <p className="text-[11px] text-blue-700 font-semibold mt-0.5">
                             Rec. Prep Start: {formatTimeShort(booking.recommendedPrepStartAt)} • {formatPrepCountdown(booking, nowMs)}
@@ -1209,24 +1641,14 @@ export default function RestaurantDashboard() {
                           Note: {booking.specialInstructions}
                         </p>
                       )}
-                      <div className="flex gap-2 pt-1">
-                        <button
-                          type="button"
-                          disabled={busyBookingId === booking._id}
-                          onClick={() => updateBookingStatus(booking._id, 'preparing')}
-                          className="flex-1 text-xs font-bold px-3 py-2 bg-yellow-100 text-yellow-800 rounded-lg hover:bg-yellow-200 transition-colors disabled:opacity-50"
-                        >
-                          Start Preparing Early
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyBookingId === booking._id}
-                          onClick={() => updateBookingStatus(booking._id, 'cancelled')}
-                          className="text-xs font-bold px-3 py-2 bg-red-50 text-red-600 rounded-lg hover:bg-red-100 transition-colors disabled:opacity-50"
-                        >
-                          Cancel
-                        </button>
-                      </div>
+                      <KitchenTimerControls
+                        booking={booking}
+                        mode="scheduled"
+                        startButtonLabel="Start Preparing Early"
+                        busy={busyBookingId === booking._id}
+                        onStartPreparation={handleStartPreparation}
+                        onCancel={(bId) => updateBookingStatus(bId, 'cancelled')}
+                      />
                     </div>
                   ))}
                 </div>
@@ -1246,10 +1668,10 @@ export default function RestaurantDashboard() {
                       <div className="flex justify-between items-start gap-2">
                         <div>
                           <h4 className="font-bold text-gray-900">
-                            {booking.recipient?.name || booking.customerName} <span className="text-xs text-gray-500 font-normal">({booking.tableIds?.map((t) => t.tableName).join(', ')})</span>
+                            {booking.recipient?.name || booking.customerName} <span className="text-xs text-gray-500 font-normal">({formatAssignedTables(booking) || 'Table TBD'})</span>
                           </h4>
                           <p className="text-[11px] text-yellow-800 font-semibold mt-0.5">
-                            Started: {formatTimeShort(booking.preparationStartedAt)} ({formatElapsed(booking.preparationStartedAt, nowMs)})
+                            Started: {formatTimeShort(booking.preparation?.startedAt || booking.preparationStartedAt)} ({formatElapsed(booking.preparation?.startedAt || booking.preparationStartedAt, nowMs)})
                           </p>
                         </div>
                         <span className="text-xs font-black text-gray-800">₹{(booking.totalAmount || 0).toFixed(2)}</span>
@@ -1266,14 +1688,13 @@ export default function RestaurantDashboard() {
                           Note: {booking.specialInstructions}
                         </p>
                       )}
-                      <button
-                        type="button"
-                        disabled={busyBookingId === booking._id}
-                        onClick={() => updateBookingStatus(booking._id, 'ready')}
-                        className="w-full text-xs font-bold px-3 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors disabled:opacity-50"
-                      >
-                        Mark Ready
-                      </button>
+                      <KitchenTimerControls
+                        booking={booking}
+                        mode="preparing"
+                        busy={busyBookingId === booking._id}
+                        onExtendPreparation={handleExtendPreparation}
+                        onMarkReady={handleMarkPreparationReady}
+                      />
                     </div>
                   ))}
                 </div>
@@ -1293,7 +1714,7 @@ export default function RestaurantDashboard() {
                       <div className="flex justify-between items-start gap-2">
                         <div>
                           <h4 className="font-bold text-gray-900">
-                            {booking.recipient?.name || booking.customerName} <span className="text-xs text-gray-500 font-normal">({booking.tableIds?.map((t) => t.tableName).join(', ')})</span>
+                            {booking.recipient?.name || booking.customerName} <span className="text-xs text-gray-500 font-normal">({formatAssignedTables(booking) || 'Table TBD'})</span>
                           </h4>
                           <p className="text-[11px] text-emerald-700 font-semibold mt-0.5">
                             Ready at: {formatTimeShort(booking.readyAt)} ({formatElapsed(booking.readyAt, nowMs)})
@@ -1339,7 +1760,7 @@ export default function RestaurantDashboard() {
                         <div className="flex justify-between items-start gap-2">
                           <div>
                             <h4 className="font-bold text-gray-900">
-                              {booking.recipient?.name || booking.customerName} • {booking.tableIds?.map((t) => t.tableName).join(', ')}
+                              {booking.recipient?.name || booking.customerName} • {formatAssignedTables(booking) || 'Table TBD'}
                             </h4>
                             <p className="text-[11px] text-gray-500">
                               Served: {formatTimeShort(booking.servedAt)} • Ref: {booking._id}
@@ -1384,275 +1805,51 @@ export default function RestaurantDashboard() {
       )}
 
       {/* ── RESERVATIONS & PAYMENTS TAB ── */}
-      {activeTab === 'reservations' && (
-        <div className="glass-card p-6 rounded-2xl space-y-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-xl font-bold flex items-center gap-2">
-                <CalendarCheck className="text-primary" size={22} /> All Reservations, Balances &amp; History ({bookings.length})
-              </h2>
-              <p className="text-xs text-gray-500 mt-0.5">
-                View table-only and pre-order reservations, settle counter payments after service, and track completed or cancelled bookings.
-              </p>
-            </div>
-            <div className="text-xs font-bold text-gray-500 flex gap-3">
-              <span>Completed: {completedOrders.length}</span>
-              <span>Cancelled: {cancelledOrders.length}</span>
-            </div>
-          </div>
+      {!loading && activeTab === 'reservations' && (
+        <RestaurantReservationsSection
+          bookings={bookings}
+          tables={tables}
+          busyBookingId={busyBookingId}
+          statusMsg={statusMsg}
+          statusError={statusError}
+          onConfirmTable={handleConfirmTable}
+          onAcceptBooking={handleAcceptBooking}
+          onRejectBooking={handleRejectBooking}
+          onMarkManualRefund={handleMarkManualRefund}
+          onOpenScanner={() => setScannerOpen(true)}
+          onUpdateStatus={updateBookingStatus}
+          onConfirmCounterPayment={confirmCounterPayment}
+        />
+      )}
 
-          {statusMsg && (
-            <div className="bg-green-50 border border-green-200 text-green-700 px-4 py-2.5 rounded-xl text-sm font-semibold">{statusMsg}</div>
-          )}
-          {statusError && (
-            <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-2.5 rounded-xl text-sm font-semibold">{statusError}</div>
-          )}
-
-          {bookings.length === 0 ? (
-            <p className="text-center text-gray-400 py-8">No reservations yet.</p>
-          ) : (
-            <div className="space-y-3">
-              {bookings.map((booking) => {
-                const remaining = Number(
-                  booking.remainingAmount ?? Math.max(0, (booking.totalAmount || 0) - (booking.advanceAmount || 0))
-                );
-                const isSettled = booking.paymentStatus === 'paid' || remaining <= 0;
-                return (
-                  <div key={booking._id} className="border border-gray-200 rounded-xl p-4 bg-white space-y-2">
-                    <div className="flex flex-wrap justify-between items-start gap-2">
-                      <div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-bold text-gray-900">{booking.recipient?.name || booking.customerName}</span>
-                          <span className="text-xs text-gray-500">({booking.numberOfPeople} Guests)</span>
-                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 uppercase">
-                            {booking.status}
-                          </span>
-                          {booking.bookingFor === 'guest' && (
-                            <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-700">Guest</span>
-                          )}
-                        </div>
-                        <p className="text-xs text-gray-600 mt-0.5">
-                          {booking.tableIds?.map((t) => t.tableName).join(', ') || 'Table N/A'} • {formatDateTimeShort(booking.reservationStart || booking.bookingTime)}
-                        </p>
-                        {booking.specialInstructions && (
-                          <p className="text-xs text-amber-800 mt-1">Special Note: {booking.specialInstructions}</p>
-                        )}
-                      </div>
-                      <div className="text-right text-xs space-y-0.5">
-                        <div className="font-black text-gray-900">Total: ₹{(booking.totalAmount || 0).toFixed(2)}</div>
-                        <div className="text-orange-600 font-semibold">Advance: ₹{(booking.advanceAmount || 0).toFixed(2)}</div>
-                        <div className={isSettled ? 'text-green-700 font-bold' : 'text-red-600 font-bold'}>
-                          {isSettled ? 'Balance Settled ✓' : `Remaining: ₹${remaining.toFixed(2)}`}
-                        </div>
-                      </div>
-                    </div>
-
-                    {booking.status !== 'cancelled' && booking.status !== 'completed' && (
-                      <div className="flex flex-wrap gap-2 pt-2 border-t border-gray-100">
-                        {booking.status === 'served' && !isSettled && (
-                          <button
-                            type="button"
-                            disabled={busyBookingId === booking._id}
-                            onClick={() => confirmCounterPayment(booking._id, true)}
-                            className="text-xs font-bold px-3 py-1.5 bg-slate-900 text-white rounded-lg hover:bg-primary transition-colors disabled:opacity-50"
-                          >
-                            Confirm Counter Payment &amp; Complete
-                          </button>
-                        )}
-                        {booking.status === 'served' && isSettled && (
-                          <button
-                            type="button"
-                            disabled={busyBookingId === booking._id}
-                            onClick={() => updateBookingStatus(booking._id, 'completed')}
-                            className="text-xs font-bold px-3 py-1.5 bg-emerald-600 text-white rounded-lg hover:bg-emerald-700 transition-colors disabled:opacity-50"
-                          >
-                            Complete Reservation
-                          </button>
-                        )}
-                        {booking.status === 'confirmed' && booking.items?.length === 0 && (
-                          <button
-                            type="button"
-                            disabled={busyBookingId === booking._id}
-                            onClick={() => updateBookingStatus(booking._id, 'served')}
-                            className="text-xs font-bold px-3 py-1.5 bg-green-100 text-green-800 rounded-lg hover:bg-green-200 transition-colors disabled:opacity-50"
-                          >
-                            Mark Seated / Served
-                          </button>
-                        )}
-                        {booking.status !== 'served' && (
-                          <button
-                            type="button"
-                            disabled={busyBookingId === booking._id}
-                            onClick={() => updateBookingStatus(booking._id, 'cancelled')}
-                            className="text-xs font-bold px-3 py-1.5 bg-red-50 text-red-600 rounded-lg hover:bg-red-100 transition-colors disabled:opacity-50"
-                          >
-                            Cancel
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+      {/* ── BILLING SETTINGS TAB ── */}
+      {!loading && activeTab === 'billing' && (
+        <RestaurantBillingSettingsSection
+          restaurant={restaurant}
+          onUpdated={(nextBilling) =>
+            setRestaurant((prev) => (prev ? { ...prev, billingSettings: nextBilling } : prev))
+          }
+        />
       )}
 
       {/* ── TABLES TAB ── */}
-      {activeTab === 'tables' && (
-        <div className="space-y-6">
-          <div className="glass-card p-6 rounded-2xl">
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-              <div className="flex items-center gap-3">
-                <div className="p-2 bg-emerald-100 rounded-xl"><Grid className="text-emerald-600" size={22} /></div>
-                <div>
-                  <h2 className="text-xl font-bold">Live Table Management</h2>
-                  <p className="text-gray-500 text-sm">Manage chair capacity and operational statuses (`AVAILABLE`, `RESERVED`, `OCCUPIED`, `CLEANING`, `UNAVAILABLE`) without disrupting future bookings.</p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => fetchAll()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold transition-colors"
-              >
-                <RefreshCw size={14} /> Refresh Tables
-              </button>
-            </div>
-
-            {statusMsg && (
-              <div className="bg-green-50 border border-green-200 text-green-700 px-4 py-2.5 rounded-xl text-sm font-semibold mb-4">{statusMsg}</div>
-            )}
-            {statusError && (
-              <div className="bg-red-50 border border-red-200 text-red-700 px-4 py-2.5 rounded-xl text-sm font-semibold mb-4">{statusError}</div>
-            )}
-
-            {tables.length === 0 ? (
-              <div className="text-center py-10 text-gray-400 bg-gray-50 rounded-2xl border border-dashed border-gray-200">
-                <Grid size={40} className="mx-auto mb-3 opacity-30" />
-                <p className="font-semibold">No tables found.</p>
-                <p className="text-sm mt-1">Go to Kitchen &amp; Overview and increase Total Tables first.</p>
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-                {tables.map((table) => {
-                  const opStatus = table.operationalStatus || (table.isAvailable ? 'available' : 'occupied');
-                  const statusMeta = TABLE_STATUS_META[opStatus] || TABLE_STATUS_META.available;
-                  return (
-                    <div key={table._id} className="p-4 bg-white border border-gray-200 rounded-2xl shadow-sm hover:shadow-md transition-all flex flex-col justify-between gap-3">
-                      <div>
-                        <div className="flex items-center justify-between gap-2 mb-2">
-                          <div className="font-black text-gray-800 text-lg">{table.tableName}</div>
-                          <span className={`text-[10px] font-black px-2.5 py-0.5 rounded-full border ${statusMeta.cls}`}>
-                            {statusMeta.label}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center justify-between text-xs text-gray-500 mb-3">
-                          <span className="font-bold uppercase tracking-wider">{table.seats} Chairs</span>
-                          <div className="flex items-center gap-2 bg-gray-50 rounded-lg p-1 border border-gray-100">
-                            <button
-                              type="button"
-                              onClick={() => updateIndividualTable(table._id, -1)}
-                              className="w-6 h-6 rounded bg-white border border-gray-200 flex items-center justify-center font-bold text-gray-600 hover:text-red-500"
-                            >−</button>
-                            <span className="font-black w-4 text-center text-gray-800">{table.seats}</span>
-                            <button
-                              type="button"
-                              onClick={() => updateIndividualTable(table._id, 1)}
-                              className="w-6 h-6 rounded bg-white border border-gray-200 flex items-center justify-center font-bold text-gray-600 hover:text-emerald-500"
-                            >+</button>
-                          </div>
-                        </div>
-
-                        {table.activeBooking ? (
-                          <div className="bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-xs space-y-0.5 mb-2">
-                            <p className="font-bold text-gray-900">
-                              {table.activeBooking.customerName} ({table.activeBooking.numberOfPeople}p)
-                            </p>
-                            <p className="text-gray-600">
-                              Time: {formatTimeShort(table.activeBooking.reservationStart || table.activeBooking.bookingTime)}
-                            </p>
-                            <p className="text-orange-700 font-semibold capitalize">
-                              Prep: {table.activeBooking.kitchenStatus || table.activeBooking.status}
-                            </p>
-                          </div>
-                        ) : (
-                          <p className="text-xs text-gray-400 italic mb-2">No active immediate reservation</p>
-                        )}
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-gray-100">
-                        {opStatus !== 'occupied' && opStatus !== 'unavailable' && (
-                          <button
-                            type="button"
-                            disabled={tableBusyId === table._id}
-                            onClick={() => updateTableOperationalStatus(table._id, 'occupied')}
-                            className="text-[11px] font-bold px-2 py-1.5 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 disabled:opacity-50"
-                          >
-                            Mark Occupied
-                          </button>
-                        )}
-                        {opStatus === 'occupied' && (
-                          <button
-                            type="button"
-                            disabled={tableBusyId === table._id}
-                            onClick={() => updateTableOperationalStatus(table._id, 'cleaning')}
-                            className="text-[11px] font-bold px-2 py-1.5 rounded-lg bg-purple-50 text-purple-800 border border-purple-200 hover:bg-purple-100 disabled:opacity-50"
-                          >
-                            Mark Cleaning
-                          </button>
-                        )}
-                        {opStatus !== 'available' && (
-                          <button
-                            type="button"
-                            disabled={tableBusyId === table._id}
-                            onClick={() => updateTableOperationalStatus(table._id, 'available')}
-                            className="text-[11px] font-bold px-2 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 disabled:opacity-50"
-                          >
-                            Mark Available
-                          </button>
-                        )}
-                        {opStatus !== 'unavailable' && (
-                          <button
-                            type="button"
-                            disabled={tableBusyId === table._id}
-                            onClick={() => updateTableOperationalStatus(table._id, 'unavailable')}
-                            className="text-[11px] font-bold px-2 py-1.5 rounded-lg bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 disabled:opacity-50"
-                          >
-                            Set Unavailable
-                          </button>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            const res = await fetch(`${API}/api/restaurants/mine/tables/${table._id}/qr`, {
-                              credentials: 'include',
-                            });
-                            const data = await res.json();
-                            if (res.ok) setTableQrModal(data);
-                            else setStatusError(data.error || 'Could not generate table QR.');
-                          } catch {
-                            setStatusError('Could not generate table QR.');
-                          }
-                        }}
-                        className="text-[11px] font-bold px-2 py-2 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100"
-                      >
-                        Show Table QR
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
+      {!loading && activeTab === 'tables' && (
+        <RestaurantTablesSection
+          tables={tables}
+          tableBusyId={tableBusyId}
+          statusMsg={statusMsg}
+          statusError={statusError}
+          onRefresh={() => fetchAll()}
+          onCreateTable={handleCreateTable}
+          onUpdateTable={handleUpdateTable}
+          onDeleteTable={handleDeleteTable}
+          onUpdateTableStatus={updateTableOperationalStatus}
+          onOpenScanner={() => setScannerOpen(true)}
+        />
       )}
 
       {/* ── MENU TAB ── */}
-      {activeTab === 'menu' && (
+      {!loading && activeTab === 'menu' && (
         <div className="space-y-6">
           <div className="glass-card p-6 rounded-2xl">
             <h2 className="text-xl font-bold mb-6 flex items-center gap-2">
@@ -1722,15 +1919,12 @@ export default function RestaurantDashboard() {
                   placeholder="Blank if no discount"
                 />
               </div>
-              <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">Prep Time (mins)</label>
-                <input
-                  required type="number" min="1" value={newItem.prepTime}
-                  onChange={e => setNewItem({ ...newItem, prepTime: e.target.value })}
-                  className="w-full px-4 py-3 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary"
-                  placeholder="20"
-                />
-              </div>
+              <PreparationTimeInput
+                id="add-dish-prep-time"
+                value={newItem.prepTime}
+                onChange={(val) => setNewItem({ ...newItem, prepTime: val })}
+                inputClassName="w-full px-4 py-3 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-white"
+              />
               <div>
                 <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">Quantity/Serving</label>
                 <select
@@ -1764,15 +1958,50 @@ export default function RestaurantDashboard() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">Availability</label>
+                <label className="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">Stock Status</label>
                 <select
                   value={newItem.isAvailable ? 'available' : 'unavailable'}
                   onChange={e => setNewItem({ ...newItem, isAvailable: e.target.value === 'available' })}
                   className="w-full px-4 py-3 border border-gray-200 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-primary"
                 >
                   <option value="available">Available Now</option>
-                  <option value="unavailable">Hidden / Unavailable</option>
+                  <option value="unavailable">Sold Out</option>
                 </select>
+              </div>
+              <div className="md:col-span-4 bg-gray-50 border border-gray-200 rounded-xl p-4 space-y-3">
+                <label className="inline-flex items-center gap-2 text-xs font-bold text-gray-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(newItem.scheduleEnabled)}
+                    onChange={(e) => setNewItem({ ...newItem, scheduleEnabled: e.target.checked })}
+                    className="w-4 h-4 accent-[#F97316]"
+                  />
+                  Restrict availability to a fixed daily time window (e.g. Breakfast / Lunch hours)
+                </label>
+                {newItem.scheduleEnabled && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-bold text-gray-500 uppercase mb-1">Available From</label>
+                      <input
+                        type="time"
+                        required
+                        value={newItem.availableFrom}
+                        onChange={(e) => setNewItem({ ...newItem, availableFrom: e.target.value })}
+                        className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-gray-500 uppercase mb-1">Available To</label>
+                      <input
+                        type="time"
+                        required
+                        value={newItem.availableTo}
+                        onChange={(e) => setNewItem({ ...newItem, availableTo: e.target.value })}
+                        className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
               <div className="md:col-span-4">
                 <ImageUpload
@@ -1812,7 +2041,13 @@ export default function RestaurantDashboard() {
               </div>
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
-                {menuItems.map(item => (
+                {menuItems.map(item => {
+                  const isSoldOut = item.isAvailable === false;
+                  const sched = item.availabilitySchedule;
+                  const schedLabel = sched?.enabled && sched?.startTime && sched?.endTime
+                    ? `${formatTime12h(sched.startTime)} – ${formatTime12h(sched.endTime)}`
+                    : '';
+                  return (
                   <div key={item._id} className="relative flex flex-col items-center group/portal">
                     <MenuItemCard
                       imageUrl={getMenuItemImageUrl(item)}
@@ -1823,16 +2058,28 @@ export default function RestaurantDashboard() {
                       price={item.price}
                       originalPrice={item.originalPrice || item.price}
                       quantity={item.quantity || "1 Portion"}
-                      prepTimeInMinutes={item.prepTime || 20}
+                      prepTimeInMinutes={item.preparationTimeMinutes || item.prepTime || 15}
+                      showPrepTime={true}
+                      disabled={isSoldOut}
+                      availabilityBadge={
+                        isSoldOut ? 'Sold Out' : schedLabel ? `Hours: ${schedLabel}` : ''
+                      }
                       onAdd={() => {}}
                       className="pointer-events-none shadow-sm w-full"
                     />
-                    {!item.isAvailable && (
-                      <span className="absolute top-3 left-3 bg-slate-900/85 text-white text-[10px] font-bold px-2.5 py-1 rounded-full z-20">
-                        Hidden from Menu
-                      </span>
-                    )}
-                    <div className="mt-2 w-full flex gap-2">
+                    <div className="mt-2 w-full flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        disabled={togglingMenuId === item._id}
+                        onClick={() => handleToggleDishSoldOut(item)}
+                        className={`text-xs font-bold py-2 px-2.5 rounded-xl border transition-colors disabled:opacity-50 ${
+                          isSoldOut
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                            : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
+                        }`}
+                      >
+                        {togglingMenuId === item._id ? '...' : (isSoldOut ? 'Mark Available' : 'Mark Sold Out')}
+                      </button>
                       <button
                         type="button"
                         onClick={() => openEditDishModal(item)}
@@ -1850,7 +2097,8 @@ export default function RestaurantDashboard() {
                       </button>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1930,25 +2178,60 @@ export default function RestaurantDashboard() {
                         className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm"
                       />
                     </div>
+                    <PreparationTimeInput
+                      id="edit-dish-prep-time"
+                      value={editDishForm.prepTime}
+                      onChange={(val) => setEditDishForm({ ...editDishForm, prepTime: val })}
+                      labelClassName="block text-xs font-bold text-gray-500 uppercase mb-1"
+                      inputClassName="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white"
+                    />
                     <div>
-                      <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Prep Time (mins)</label>
-                      <input
-                        required type="number" min="1" value={editDishForm.prepTime}
-                        onChange={(e) => setEditDishForm({ ...editDishForm, prepTime: e.target.value })}
-                        className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Availability</label>
+                      <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Stock Status</label>
                       <select
                         value={editDishForm.isAvailable ? 'available' : 'unavailable'}
                         onChange={(e) => setEditDishForm({ ...editDishForm, isAvailable: e.target.value === 'available' })}
                         className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm bg-white"
                       >
                         <option value="available">Available</option>
-                        <option value="unavailable">Unavailable / Hidden</option>
+                        <option value="unavailable">Sold Out</option>
                       </select>
                     </div>
+                  </div>
+
+                  <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 space-y-2.5">
+                    <label className="inline-flex items-center gap-2 text-xs font-bold text-gray-800 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={Boolean(editDishForm.scheduleEnabled)}
+                        onChange={(e) => setEditDishForm({ ...editDishForm, scheduleEnabled: e.target.checked })}
+                        className="w-4 h-4 accent-[#F97316]"
+                      />
+                      Restrict to specific daily serving hours
+                    </label>
+                    {editDishForm.scheduleEnabled && (
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-500 uppercase mb-1">From</label>
+                          <input
+                            type="time"
+                            required
+                            value={editDishForm.availableFrom || '12:00'}
+                            onChange={(e) => setEditDishForm({ ...editDishForm, availableFrom: e.target.value })}
+                            className="w-full px-3 py-1.5 border border-gray-200 rounded-xl text-sm bg-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-gray-500 uppercase mb-1">To</label>
+                          <input
+                            type="time"
+                            required
+                            value={editDishForm.availableTo || '15:00'}
+                            onChange={(e) => setEditDishForm({ ...editDishForm, availableTo: e.target.value })}
+                            className="w-full px-3 py-1.5 border border-gray-200 rounded-xl text-sm bg-white"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div>
@@ -1987,7 +2270,7 @@ export default function RestaurantDashboard() {
       )}
 
       {/* ── WHATSAPP TAB ── */}
-      {activeTab === 'whatsapp' && (
+      {!loading && activeTab === 'whatsapp' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
           {/* Connection Status */}
           <div className="glass-card p-6 rounded-2xl space-y-5">
@@ -2159,8 +2442,8 @@ export default function RestaurantDashboard() {
         </div>
       )}
 
-      {/* ── SETTINGS TAB ── */}
-      {activeTab === 'settings' && (
+      {/* ── RESTAURANT PROFILE TAB ── */}
+      {!loading && activeTab === 'profile' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
 
           {/* Restaurant Appearance (Cover Image & Logo Management) */}
@@ -2335,6 +2618,12 @@ export default function RestaurantDashboard() {
               </button>
             </form>
           </div>
+        </div>
+      )}
+
+      {/* ── SETTINGS TAB (SECURITY & NOTIFICATIONS) ── */}
+      {!loading && activeTab === 'settings' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
 
           {/* Change Password */}
           <div className="glass-card p-6 rounded-2xl space-y-5 h-fit">
@@ -2410,26 +2699,19 @@ export default function RestaurantDashboard() {
         </div>
       )}
 
-      {tableQrModal && (
-        <div className="fixed inset-0 z-[100] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-sm p-6 rounded-3xl text-center space-y-4 shadow-2xl">
-            <div className="flex items-center justify-between">
-              <div className="text-left">
-                <p className="text-xs font-black uppercase tracking-widest text-blue-600">Table Check-In QR</p>
-                <h2 className="text-xl font-black text-slate-900 mt-1">{tableQrModal.tableName}</h2>
-              </div>
-              <button type="button" onClick={() => setTableQrModal(null)} className="p-2 rounded-xl bg-slate-100 text-slate-600">
-                <X size={18} />
-              </button>
-            </div>
-            <img src={tableQrModal.qrDataUrl} alt={`${tableQrModal.tableName} check-in QR`} className="w-64 h-64 mx-auto rounded-2xl border-2 border-blue-200 p-2" />
-            <p className="text-xs text-slate-500 leading-relaxed">
-              Place this QR at the assigned table. Customers must also present their signed booking pass.
-            </p>
-          </div>
-        </div>
+      {scannerOpen && (
+        <StaffQrScannerModal
+          isOpen={scannerOpen}
+          onClose={() => setScannerOpen(false)}
+          onSuccess={async (data) => {
+            setStatusError('');
+            setStatusMsg(data?.message || 'Customer checked in! Food sent to kitchen queue.');
+            setScannerOpen(false);
+            await fetchAll({ background: true });
+          }}
+        />
       )}
 
-    </div>
+    </RestaurantPortalLayout>
   );
 }

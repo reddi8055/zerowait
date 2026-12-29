@@ -1,0 +1,221 @@
+/* Scoped CSS variables and layout primitives exclusively for the Restaurant Owner Portal.
+   Everything lives under .rp-portal so public, customer, and admin pages stay untouched. */
+
+.rp-portal {
+  --rp-primary: #F97316;
+  --rp-primary-hover: #EA580C;
+  --rp-primary-soft: #FFF7ED;
+  --rp-primary-border: #FED7AA;
+  --rp-text: #18181B;
+  --rp-text-secondary: #71717A;
+  --rp-bg: #F8F9FC;
+  --rp-card: #FFFFFF;
+  --rp-border: #E4E4E7;
+  --rp-muted-surface: #F4F4F5;
+  --rp-success: #16A34A;
+  --rp-success-soft: #F0FDF4;
+  --rp-success-border: #BBF7D0;
+  --rp-warning: #D97706;
+  --rp-warning-soft: #FFFBEB;
+  --rp-warning-border: #FDE68A;
+  --rp-danger: #DC2626;
+  --rp-danger-soft: #FEF2F2;
+  --rp-danger-border: #FECACA;
+  --rp-info: #2563EB;
+  --rp-info-soft: #EFF6FF;
+  --rp-info-border: #BFDBFE;
+  --rp-shadow-xs: 0 1px 2px 0 rgba(24, 24, 27, 0.04);
+  --rp-shadow-sm: 0 1px 3px 0 rgba(24, 24, 27, 0.06), 0 1px 2px -1px rgba(24, 24, 27, 0.04);
+  --rp-shadow-md: 0 8px 24px -6px rgba(24, 24, 27, 0.08);
+  --rp-radius-md: 12px;
+  --rp-radius-lg: 16px;
+  --rp-sidebar-width: 252px;
+  --rp-transition: 175ms cubic-bezier(0.2, 0, 0, 1);
+
+  min-height: 100vh;
+  background-color: var(--rp-bg);
+  color: var(--rp-text);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+  display: flex;
+  position: relative;
+  overflow-x: clip;
+}
+
+.rp-portal *,
+.rp-portal *::before,
+.rp-portal *::after {
+  box-sizing: border-box;
+}
+
+.rp-portal :is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--rp-primary);
+  outline-offset: 2px;
+}
+
+.rp-sidebar {
+  width: var(--rp-sidebar-width);
+  background-color: var(--rp-card);
+  border-right: 1px solid var(--rp-border);
+  flex-shrink: 0;
+  display: none;
+  flex-direction: column;
+  height: 100vh;
+  position: sticky;
+  top: 0;
+  z-index: 30;
+}
+
+@media (min-width: 1024px) {
+  .rp-sidebar {
+    display: flex;
+  }
+}
+
+.rp-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.625rem 0.875rem;
+  border-radius: var(--rp-radius-md);
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--rp-text-secondary);
+  background-color: transparent;
+  border: 1px solid transparent;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color var(--rp-transition), color var(--rp-transition), border-color var(--rp-transition);
+}
+
+.rp-nav-item:hover {
+  background-color: var(--rp-muted-surface);
+  color: var(--rp-text);
+}
+
+.rp-nav-item[data-active="true"] {
+  background-color: var(--rp-primary-soft);
+  color: var(--rp-primary-hover);
+  border-color: var(--rp-primary-border);
+  font-weight: 700;
+}
+
+.rp-nav-item[data-active="true"] .rp-nav-icon {
+  color: var(--rp-primary);
+}
+
+.rp-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--rp-bg);
+}
+
+.rp-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background-color: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--rp-border);
+}
+
+.rp-header-inner {
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 1rem 1.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.rp-content {
+  width: 100%;
+  max-width: 1380px;
+  margin: 0 auto;
+  padding: 1.5rem 1.25rem 3rem;
+  flex: 1 1 auto;
+}
+
+.rp-card {
+  background-color: var(--rp-card);
+  border: 1px solid var(--rp-border);
+  border-radius: var(--rp-radius-lg);
+  box-shadow: var(--rp-shadow-xs);
+}
+
+.rp-card-interactive {
+  background-color: var(--rp-card);
+  border: 1px solid var(--rp-border);
+  border-radius: var(--rp-radius-lg);
+  box-shadow: var(--rp-shadow-xs);
+  transition: box-shadow var(--rp-transition), border-color var(--rp-transition), transform var(--rp-transition);
+}
+
+.rp-card-interactive:hover {
+  border-color: #D4D4D8;
+  box-shadow: var(--rp-shadow-sm);
+}
+
+/* Override glass-card styling cleanly inside existing preserved tabs when wrapped by .rp-portal */
+.rp-portal .glass-card {
+  background: var(--rp-card);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border: 1px solid var(--rp-border);
+  border-radius: var(--rp-radius-lg);
+  box-shadow: var(--rp-shadow-xs);
+}
+
+.rp-btn-primary {
+  background-color: var(--rp-primary);
+  color: #FFFFFF;
+  border: 1px solid var(--rp-primary);
+  border-radius: var(--rp-radius-md);
+  font-weight: 600;
+  transition: background-color var(--rp-transition), box-shadow var(--rp-transition);
+}
+
+.rp-btn-primary:hover:not(:disabled) {
+  background-color: var(--rp-primary-hover);
+  border-color: var(--rp-primary-hover);
+}
+
+.rp-skeleton-shimmer {
+  background: linear-gradient(90deg, #F4F4F5 25%, #E4E4E7 37%, #F4F4F5 63%);
+  background-size: 400% 100%;
+  animation: rp-shimmer 1.4s ease infinite;
+}
+
+@keyframes rp-shimmer {
+  0% {
+    background-position: 100% 0;
+  }
+  100% {
+    background-position: 0 0;
+  }
+}
+
+@media (min-width: 768px) {
+  .rp-header-inner {
+    padding: 1rem 2rem;
+  }
+
+  .rp-content {
+    padding: 1.75rem 2rem 3.5rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rp-portal *,
+  .rp-portal *::before,
+  .rp-portal *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+}
+

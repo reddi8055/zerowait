@@ -90,20 +90,24 @@ export async function runSeed({ confirmation } = {}) {
     }))
   );
 
-  // 7. Add menu items (uses local placeholder assets in UI unless uploaded by restaurant owner)
-  const emptyImage = { url: '', publicId: '', provider: 'none' };
+  // 7. Add menu items with local menu dish photos in frontend/public/menu/
+  const staticDishImage = (filename) => ({
+    url: `/menu/${filename}`,
+    publicId: '',
+    provider: 'external',
+  });
   const menuItems = await MenuItem.insertMany([
-    { restaurantId: restaurant._id, name: 'Veg Spring Rolls',  description: 'Crispy golden vegetable spring rolls with sweet chili dip.', category: 'starter', price: 199, originalPrice: 249, isVegetarian: true,  prepTime: 10, quantity: '4 Pieces', imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Chicken Tikka',     description: 'Charcoal-grilled boneless chicken marinated in spiced yogurt.', category: 'starter', price: 349, originalPrice: 399, isVegetarian: false, prepTime: 15, quantity: '6 Pieces', imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Paneer Tikka',      description: 'Smoky tandoori cottage cheese skewers with bell peppers.', category: 'starter', price: 299, originalPrice: 349, isVegetarian: true,  prepTime: 12, quantity: '6 Pieces', imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Butter Chicken',    description: 'Slow-simmered pulled tandoori chicken in velvety tomato cream.', category: 'main',    price: 449, originalPrice: 499, isVegetarian: false, prepTime: 20, quantity: '1 Plate',  imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Dal Makhani',       description: 'Slow-cooked black lentils finished with butter and cream.', category: 'main',    price: 329, originalPrice: 379, isVegetarian: true,  prepTime: 18, quantity: '1 Bowl',   imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Chicken Biryani',   description: 'Fragrant basmati rice layered with saffron and tender spiced chicken.', category: 'main',    price: 499, originalPrice: 549, isVegetarian: false, prepTime: 25, quantity: '1 Plate',  imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Veg Pulao',         description: 'Aromatic rice pilaf tossed with seasonal vegetables and whole spices.', category: 'main',    price: 279, originalPrice: 329, isVegetarian: true,  prepTime: 15, quantity: '1 Plate',  imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Gulab Jamun',       description: 'Warm khoya dumplings soaked in rose-cardamom syrup.', category: 'dessert', price: 149, originalPrice: 179, isVegetarian: true,  prepTime: 5,  quantity: '2 Pieces', imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Chocolate Brownie', description: 'Warm fudgy dark-chocolate brownie square.', category: 'dessert', price: 199, originalPrice: 229, isVegetarian: true,  prepTime: 8,  quantity: '1 Piece',  imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Mango Lassi',       description: 'Chilled whipped mango and yogurt drink.', category: 'drink',   price: 149, originalPrice: 179, isVegetarian: true,  prepTime: 3,  quantity: '300ml',    imageUrl: '', image: emptyImage },
-    { restaurantId: restaurant._id, name: 'Fresh Lime Soda',   description: 'Sparkling chilled limeade with mint.', category: 'drink',   price: 99,  originalPrice: 119, isVegetarian: true,  prepTime: 2,  quantity: '250ml',    imageUrl: '', image: emptyImage },
+    { restaurantId: restaurant._id, name: 'Veg Spring Rolls',  description: 'Crispy golden vegetable spring rolls with sweet chili dip.', category: 'starter', price: 199, originalPrice: 249, isVegetarian: true,  prepTime: 10, quantity: '4 Pieces', imageUrl: '/menu/veg-spring-rolls.jpg',  image: staticDishImage('veg-spring-rolls.jpg') },
+    { restaurantId: restaurant._id, name: 'Chicken Tikka',     description: 'Charcoal-grilled boneless chicken marinated in spiced yogurt.', category: 'starter', price: 349, originalPrice: 399, isVegetarian: false, prepTime: 15, quantity: '6 Pieces', imageUrl: '/menu/chicken-tikka.jpg',     image: staticDishImage('chicken-tikka.jpg') },
+    { restaurantId: restaurant._id, name: 'Paneer Tikka',      description: 'Smoky tandoori cottage cheese skewers with bell peppers.', category: 'starter', price: 299, originalPrice: 349, isVegetarian: true,  prepTime: 12, quantity: '6 Pieces', imageUrl: '/menu/paneer-tikka.jpg',      image: staticDishImage('paneer-tikka.jpg') },
+    { restaurantId: restaurant._id, name: 'Butter Chicken',    description: 'Slow-simmered pulled tandoori chicken in velvety tomato cream.', category: 'main',    price: 449, originalPrice: 499, isVegetarian: false, prepTime: 20, quantity: '1 Plate',  imageUrl: '/menu/butter-chicken.jpg',    image: staticDishImage('butter-chicken.jpg') },
+    { restaurantId: restaurant._id, name: 'Dal Makhani',       description: 'Slow-cooked black lentils finished with butter and cream.', category: 'main',    price: 329, originalPrice: 379, isVegetarian: true,  prepTime: 18, quantity: '1 Bowl',   imageUrl: '/menu/dal-makhani.jpg',       image: staticDishImage('dal-makhani.jpg') },
+    { restaurantId: restaurant._id, name: 'Chicken Biryani',   description: 'Fragrant basmati rice layered with saffron and tender spiced chicken.', category: 'main',    price: 499, originalPrice: 549, isVegetarian: false, prepTime: 25, quantity: '1 Plate',  imageUrl: '/menu/chicken-biryani.jpg',   image: staticDishImage('chicken-biryani.jpg') },
+    { restaurantId: restaurant._id, name: 'Veg Pulao',         description: 'Aromatic rice pilaf tossed with seasonal vegetables and whole spices.', category: 'main',    price: 279, originalPrice: 329, isVegetarian: true,  prepTime: 15, quantity: '1 Plate',  imageUrl: '/menu/veg-pulao.jpg',         image: staticDishImage('veg-pulao.jpg') },
+    { restaurantId: restaurant._id, name: 'Gulab Jamun',       description: 'Warm khoya dumplings soaked in rose-cardamom syrup.', category: 'dessert', price: 149, originalPrice: 179, isVegetarian: true,  prepTime: 5,  quantity: '2 Pieces', imageUrl: '/menu/gulab-jamun.jpg',       image: staticDishImage('gulab-jamun.jpg') },
+    { restaurantId: restaurant._id, name: 'Chocolate Brownie', description: 'Warm fudgy dark-chocolate brownie square.', category: 'dessert', price: 199, originalPrice: 229, isVegetarian: true,  prepTime: 8,  quantity: '1 Piece',  imageUrl: '/menu/chocolate-brownie.jpg', image: staticDishImage('chocolate-brownie.jpg') },
+    { restaurantId: restaurant._id, name: 'Mango Lassi',       description: 'Chilled whipped mango and yogurt drink.', category: 'drink',   price: 149, originalPrice: 179, isVegetarian: true,  prepTime: 3,  quantity: '300ml',    imageUrl: '/menu/mango-lassi.jpg',       image: staticDishImage('mango-lassi.jpg') },
+    { restaurantId: restaurant._id, name: 'Fresh Lime Soda',   description: 'Sparkling chilled limeade with mint.', category: 'drink',   price: 99,  originalPrice: 119, isVegetarian: true,  prepTime: 2,  quantity: '250ml',    imageUrl: '/menu/fresh-lime-soda.jpg',   image: staticDishImage('fresh-lime-soda.jpg') },
   ]);
 
   return {

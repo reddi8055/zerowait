@@ -14,11 +14,17 @@ import {
   ImageValidationError,
   StorageConfigError,
 } from '../utils/imageStorage.js';
-import { serializeMenuItem } from './menuController.js';
+import { serializePublicMenuItem } from './menuController.js';
 import {
   createTableCheckInToken,
   generateBookingQRCode,
 } from '../utils/qr.js';
+
+import {
+  getDefaultBillingSettings,
+  normalizeBillingSettings,
+  validateBillingSettingsInput,
+} from '../utils/pricing.js';
 
 export function serializeRestaurant(doc) {
   if (!doc) return doc;
@@ -30,6 +36,9 @@ export function serializeRestaurant(doc) {
     coverImage,
     logo,
     imageUrl: coverImage.url,
+    billingSettings: obj.billingSettings
+      ? normalizeBillingSettings(obj.billingSettings)
+      : getDefaultBillingSettings(),
   };
 }
 
@@ -43,18 +52,77 @@ function doesIntervalOverlap(aStartMs, aEndMs, bStartMs, bEndMs) {
   return aStartMs < bEndMs && aEndMs > bStartMs;
 }
 
+function parseStrictPositiveInt(raw) {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return null;
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num < 1) return null;
+  return num;
+}
+
+async function findTableNameConflict(restaurantId, tableName, excludeTableId = null) {
+  const query = {
+    restaurantId,
+    tableName: { $regex: new RegExp(`^${escapeRegex(tableName)}$`, 'i') },
+  };
+  if (excludeTableId) query._id = { $ne: excludeTableId };
+  return Table.findOne(query).lean();
+}
+
+async function findSeatReductionConflict(restaurantId, tableId, proposedSeats) {
+  const activeBookings = await Booking.find({
+    restaurantId,
+    $or: [{ tableIds: tableId }, { tableId }],
+    status: { $in: ['confirmed', 'preparing', 'ready', 'served'] },
+  })
+    .populate('tableIds', 'tableName seats')
+    .lean();
+
+  for (const bk of activeBookings) {
+    const requiredGuests = Number(bk.numberOfPeople || 1);
+    const assigned = Array.isArray(bk.tableIds) && bk.tableIds.length > 0
+      ? bk.tableIds
+      : (bk.tableId ? [{ _id: bk.tableId, seats: proposedSeats }] : []);
+    const totalSeatsAfterChange = assigned.reduce((sum, tbl) => {
+      const tid = tbl?._id ? tbl._id.toString() : String(tbl);
+      if (tid === tableId.toString()) return sum + proposedSeats;
+      return sum + Number(tbl?.seats || 0);
+    }, 0);
+
+    if (totalSeatsAfterChange < requiredGuests) {
+      return { booking: bk, totalSeatsAfterChange, requiredGuests };
+    }
+  }
+  return null;
+}
+
+async function tableHasActiveReservation(restaurantId, table) {
+  if (table.operationalStatus === 'occupied') return true;
+  const active = await Booking.exists({
+    restaurantId,
+    $or: [{ tableIds: table._id }, { tableId: table._id }],
+    status: { $in: ['confirmed', 'preparing', 'ready', 'served'] },
+  });
+  return Boolean(active);
+}
+
 async function syncRestaurantTables(restaurantId, targetCapacity, seatsPerTable = 4) {
   const newCapacity = Math.max(0, parseInt(targetCapacity, 10) || 0);
   const currentTables = await Table.find({ restaurantId }).sort({ createdAt: 1 });
   const currentCount = currentTables.length;
 
   if (newCapacity > currentCount) {
+    const existingNames = new Set(currentTables.map((t) => String(t.tableName || '').trim().toLowerCase()));
     const tablesToInsert = [];
     const seatsCount = Math.max(1, parseInt(seatsPerTable, 10) || 4);
-    for (let i = currentCount + 1; i <= newCapacity; i++) {
+    let candidateNum = 1;
+    while (tablesToInsert.length < newCapacity - currentCount) {
+      const candidateName = `Table ${candidateNum}`;
+      candidateNum += 1;
+      if (existingNames.has(candidateName.toLowerCase())) continue;
+      existingNames.add(candidateName.toLowerCase());
       tablesToInsert.push({
         restaurantId,
-        tableName: `Table ${i}`,
+        tableName: candidateName,
         seats: seatsCount,
         isAvailable: true,
         operationalStatus: 'available',
@@ -64,7 +132,18 @@ async function syncRestaurantTables(restaurantId, targetCapacity, seatsPerTable 
       await Table.insertMany(tablesToInsert);
     }
   } else if (newCapacity < currentCount) {
-    const tablesToRemove = currentTables.slice(newCapacity).map((t) => t._id);
+    const tablesToCheck = currentTables.slice(newCapacity);
+    for (const tbl of tablesToCheck) {
+      const inUse = await tableHasActiveReservation(restaurantId, tbl);
+      if (inUse) {
+        const err = new Error(
+          `Cannot remove ${tbl.tableName} while it is occupied or has active/upcoming reservations.`
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+    }
+    const tablesToRemove = tablesToCheck.map((t) => t._id);
     if (tablesToRemove.length > 0) {
       await Table.deleteMany({ _id: { $in: tablesToRemove } });
     }
@@ -253,7 +332,7 @@ export const getRestaurantDetails = async (req, res) => {
         restaurantId,
         status: { $in: ['confirmed', 'preparing', 'ready'] },
       })
-        .select('tableIds reservationStart reservationEnd bookingTime createdAt')
+        .select('tableIds tableId reservationStart reservationEnd bookingTime createdAt')
         .lean(),
     ]);
 
@@ -264,7 +343,10 @@ export const getRestaurantDetails = async (req, res) => {
         (isNearTermRequest && (opStatus === 'occupied' || opStatus === 'cleaning'));
 
       const hasOverlap = activeBookings.some((bk) => {
-        if (!Array.isArray(bk.tableIds) || !bk.tableIds.some((tid) => tid.toString() === table._id.toString())) {
+        const matchesList = Array.isArray(bk.tableIds)
+          && bk.tableIds.some((tid) => tid.toString() === table._id.toString());
+        const matchesLegacy = bk.tableId && bk.tableId.toString() === table._id.toString();
+        if (!matchesList && !matchesLegacy) {
           return false;
         }
         const bkStart = bk.reservationStart
@@ -283,11 +365,8 @@ export const getRestaurantDetails = async (req, res) => {
       };
     });
 
-    const menuItems = rawMenuItems.map((m) => ({
-      ...serializeMenuItem(m),
-      prepTime: m.prepTime || m.preparationTimeMinutes || 20,
-      preparationTimeMinutes: m.preparationTimeMinutes || m.prepTime || 20,
-    }));
+    const refDate = new Date(slotStartMs);
+    const menuItems = rawMenuItems.map((m) => serializePublicMenuItem(m, refDate));
 
     res.json({ restaurant: serializeRestaurant(restaurant), tables, menuItems });
   } catch (error) {
@@ -439,6 +518,9 @@ export const updateRestaurantByAdmin = async (req, res) => {
     if (error instanceof ImageValidationError || error instanceof StorageConfigError) {
       return res.status(error.statusCode).json({ error: error.message });
     }
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     console.error('Error updating restaurant by admin:', error);
     res.status(500).json({ error: 'Failed to update restaurant' });
   }
@@ -538,27 +620,56 @@ export const updateMyRestaurant = async (req, res) => {
     ];
     const updates = {};
     allowed.forEach(key => { if (req.body[key] !== undefined) updates[key] = req.body[key]; });
-    
-    const restaurant = await Restaurant.findOneAndUpdate(
-      { ownerId: req.user.id },
-      { $set: updates },
-      { new: true }
-    );
-    if (!restaurant) return res.status(404).json({ error: 'Restaurant not found' });
 
-    // Sync physical Table documents if capacity was updated
+    const existing = await Restaurant.findOne({ ownerId: req.user.id });
+    if (!existing) return res.status(404).json({ error: 'Restaurant not found' });
+
+    if (req.body.billingSettings !== undefined) {
+      updates.billingSettings = validateBillingSettingsInput(req.body.billingSettings);
+    }
+
     if (req.body.capacity !== undefined) {
-      const seatsCount = req.body.seatsPerTable !== undefined ? parseInt(req.body.seatsPerTable) : (restaurant.seatsPerTable || 4);
-      await syncRestaurantTables(restaurant._id, req.body.capacity, seatsCount);
+      const parsedCap = parseInt(req.body.capacity, 10);
+      if (!Number.isInteger(parsedCap) || parsedCap < 0) {
+        return res.status(400).json({ error: 'Capacity must be zero or a positive whole number.' });
+      }
+      const seatsCount = req.body.seatsPerTable !== undefined
+        ? (parseStrictPositiveInt(req.body.seatsPerTable) || existing.seatsPerTable || 4)
+        : (existing.seatsPerTable || 4);
+      await syncRestaurantTables(existing._id, parsedCap, seatsCount);
+      updates.capacity = await Table.countDocuments({ restaurantId: existing._id });
     }
 
     if (req.body.seatsPerTable !== undefined) {
-      const newSeats = parseInt(req.body.seatsPerTable) || 4;
-      await Table.updateMany({ restaurantId: restaurant._id }, { $set: { seats: newSeats } });
+      const newSeats = parseStrictPositiveInt(req.body.seatsPerTable);
+      if (!newSeats) {
+        return res.status(400).json({ error: 'Seats per table must be a positive whole number (at least 1).' });
+      }
+      const allTables = await Table.find({ restaurantId: existing._id }).lean();
+      for (const tbl of allTables) {
+        if (newSeats < Number(tbl.seats || 0)) {
+          const conflict = await findSeatReductionConflict(existing._id, tbl._id, newSeats);
+          if (conflict) {
+            return res.status(409).json({
+              error: `Cannot reduce ${tbl.tableName} to ${newSeats} seat(s): an active reservation for ${conflict.requiredGuests} guest(s) needs at least ${conflict.requiredGuests} seats.`,
+            });
+          }
+        }
+      }
+      await Table.updateMany({ restaurantId: existing._id }, { $set: { seats: newSeats } });
     }
+
+    const restaurant = await Restaurant.findOneAndUpdate(
+      { _id: existing._id },
+      { $set: updates },
+      { new: true }
+    );
 
     res.json(serializeRestaurant(restaurant));
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
     console.error('Error updating restaurant:', error);
     res.status(500).json({ error: 'Failed to update restaurant' });
   }
@@ -902,6 +1013,10 @@ export const getMyTables = async (req, res) => {
       if (activeBooking) {
         const view = computeLivePreparationView(activeBooking, now);
         if (!view.isStaleHistorical || (tbl.currentBookingId && activeBooking._id.toString() === tbl.currentBookingId.toString())) {
+          const tblNameById = new Map(tables.map((t) => [t._id.toString(), t.tableName]));
+          const linkedNames = Array.isArray(activeBooking.tableIds)
+            ? activeBooking.tableIds.map((tid) => tblNameById.get(tid.toString())).filter(Boolean)
+            : [];
           bookingPreview = {
             _id: activeBooking._id.toString(),
             customerName: activeBooking.recipient?.name || activeBooking.customerName || 'Guest',
@@ -912,6 +1027,8 @@ export const getMyTables = async (req, res) => {
             status: activeBooking.status,
             kitchenStatus: view.kitchenStatus,
             kitchenCategory: view.kitchenCategory,
+            assignedTableNames: linkedNames,
+            isCombinedBooking: linkedNames.length > 1,
             totalAmount: activeBooking.totalAmount,
             remainingAmount: view.remainingAmount,
             paymentStatus: view.paymentStatus,
@@ -937,26 +1054,151 @@ export const getMyTables = async (req, res) => {
   }
 };
 
+export const createMyTable = async (req, res) => {
+  try {
+    const restaurant = await Restaurant.findOne({ ownerId: req.user.id });
+    if (!restaurant) return res.status(404).json({ error: 'Restaurant not found.' });
+
+    const tableName = typeof req.body?.tableName === 'string' ? req.body.tableName.trim() : '';
+    if (!tableName) {
+      return res.status(400).json({ error: 'Table name or number is required.' });
+    }
+    if (tableName.length > 50) {
+      return res.status(400).json({ error: 'Table name cannot exceed 50 characters.' });
+    }
+
+    const seats = parseStrictPositiveInt(req.body?.seats);
+    if (!seats) {
+      return res.status(400).json({ error: 'Seating capacity must be a positive whole number (at least 1).' });
+    }
+
+    const duplicate = await findTableNameConflict(restaurant._id, tableName);
+    if (duplicate) {
+      return res.status(409).json({
+        error: `A table named "${duplicate.tableName}" already exists in your restaurant.`,
+      });
+    }
+
+    const created = await Table.create({
+      restaurantId: restaurant._id,
+      tableName,
+      seats,
+      isAvailable: true,
+      operationalStatus: 'available',
+      statusUpdatedAt: new Date(),
+    });
+
+    const totalTables = await Table.countDocuments({ restaurantId: restaurant._id });
+    await Restaurant.updateOne({ _id: restaurant._id }, { $set: { capacity: totalTables } });
+
+    return res.status(201).json({
+      message: `${created.tableName} (${created.seats} seats) added.`,
+      table: {
+        ...created.toObject(),
+        operationalStatus: 'available',
+        isAvailable: true,
+        activeBooking: null,
+      },
+      capacity: totalTables,
+    });
+  } catch (error) {
+    console.error('Error creating table:', error);
+    return res.status(500).json({ error: 'Failed to create table.' });
+  }
+};
+
 export const updateMyTable = async (req, res) => {
   try {
     const tableId = req.params.tableId;
     if (!mongoose.isValidObjectId(tableId)) {
-      return res.status(400).json({ error: 'Invalid table ID' });
+      return res.status(400).json({ error: 'Invalid table ID.' });
     }
-    const { seats, tableName } = req.body;
+    const { seats, tableName } = req.body || {};
+    if (seats === undefined && tableName === undefined) {
+      return res.status(400).json({ error: 'Provide tableName or seats to update.' });
+    }
+
     const restaurant = await Restaurant.findOne({ ownerId: req.user.id });
-    if (!restaurant) return res.status(404).json({ error: 'Restaurant not found' });
+    if (!restaurant) return res.status(404).json({ error: 'Restaurant not found.' });
 
     const table = await Table.findOne({ _id: tableId, restaurantId: restaurant._id });
-    if (!table) return res.status(404).json({ error: 'Table not found' });
+    if (!table) return res.status(404).json({ error: 'Table not found for your restaurant.' });
 
-    if (seats !== undefined) table.seats = Math.max(1, parseInt(seats, 10) || 1);
-    if (tableName !== undefined && String(tableName).trim()) table.tableName = String(tableName).trim();
+    if (tableName !== undefined) {
+      const trimmedName = typeof tableName === 'string' ? tableName.trim() : '';
+      if (!trimmedName) {
+        return res.status(400).json({ error: 'Table name or number cannot be empty.' });
+      }
+      if (trimmedName.length > 50) {
+        return res.status(400).json({ error: 'Table name cannot exceed 50 characters.' });
+      }
+      const duplicate = await findTableNameConflict(restaurant._id, trimmedName, table._id);
+      if (duplicate) {
+        return res.status(409).json({
+          error: `A table named "${duplicate.tableName}" already exists in your restaurant.`,
+        });
+      }
+      table.tableName = trimmedName;
+    }
 
+    if (seats !== undefined) {
+      const parsedSeats = parseStrictPositiveInt(seats);
+      if (!parsedSeats) {
+        return res.status(400).json({ error: 'Seating capacity must be a positive whole number (at least 1).' });
+      }
+      if (parsedSeats < Number(table.seats || 0)) {
+        const conflict = await findSeatReductionConflict(restaurant._id, table._id, parsedSeats);
+        if (conflict) {
+          return res.status(409).json({
+            error: `Cannot reduce ${table.tableName} to ${parsedSeats} seat(s): an active or upcoming reservation for ${conflict.requiredGuests} guest(s) requires at least ${conflict.requiredGuests} seats.`,
+          });
+        }
+      }
+      table.seats = parsedSeats;
+    }
+
+    table.statusUpdatedAt = new Date();
     await table.save();
-    res.json(table);
+    return res.json(table);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to update table' });
+    console.error('Error updating table:', error);
+    return res.status(500).json({ error: 'Failed to update table.' });
+  }
+};
+
+export const deleteMyTable = async (req, res) => {
+  try {
+    const { tableId } = req.params;
+    if (!mongoose.isValidObjectId(tableId)) {
+      return res.status(400).json({ error: 'Invalid table ID.' });
+    }
+
+    const restaurant = await Restaurant.findOne({ ownerId: req.user.id });
+    if (!restaurant) return res.status(404).json({ error: 'Restaurant not found.' });
+
+    const table = await Table.findOne({ _id: tableId, restaurantId: restaurant._id });
+    if (!table) return res.status(404).json({ error: 'Table not found for your restaurant.' });
+
+    const inUse = await tableHasActiveReservation(restaurant._id, table);
+    if (inUse) {
+      return res.status(409).json({
+        error: `Cannot delete ${table.tableName} because it is occupied or assigned to an active/upcoming reservation.`,
+      });
+    }
+
+    await Table.deleteOne({ _id: table._id, restaurantId: restaurant._id });
+
+    const remainingCount = await Table.countDocuments({ restaurantId: restaurant._id });
+    await Restaurant.updateOne({ _id: restaurant._id }, { $set: { capacity: remainingCount } });
+
+    return res.json({
+      message: `${table.tableName} deleted.`,
+      deletedTableId: table._id.toString(),
+      capacity: remainingCount,
+    });
+  } catch (error) {
+    console.error('Error deleting table:', error);
+    return res.status(500).json({ error: 'Failed to delete table.' });
   }
 };
 
@@ -1031,5 +1273,49 @@ export const updateMyTableStatus = async (req, res) => {
   } catch (error) {
     console.error('Error updating table status:', error);
     return res.status(500).json({ error: 'Failed to update table status.' });
+  }
+};
+
+export const getMyBillingSettings = async (req, res) => {
+  try {
+    const restaurant = await Restaurant.findOne({ ownerId: req.user.id }).lean();
+    if (!restaurant) {
+      return res.status(404).json({ error: 'Restaurant not found for your account.' });
+    }
+    return res.json({
+      restaurantId: restaurant._id,
+      restaurantName: restaurant.name,
+      billingSettings: normalizeBillingSettings(restaurant.billingSettings),
+    });
+  } catch (error) {
+    console.error('Error fetching billing settings:', error);
+    return res.status(500).json({ error: 'Failed to load billing settings.' });
+  }
+};
+
+export const updateMyBillingSettings = async (req, res) => {
+  try {
+    const restaurant = await Restaurant.findOne({ ownerId: req.user.id });
+    if (!restaurant) {
+      return res.status(404).json({ error: 'Restaurant not found for your account.' });
+    }
+
+    const payload = req.body?.billingSettings || req.body;
+    const validated = validateBillingSettingsInput(payload);
+
+    restaurant.billingSettings = validated;
+    await restaurant.save();
+
+    return res.json({
+      message: 'Billing settings updated successfully.',
+      billingSettings: normalizeBillingSettings(restaurant.billingSettings),
+      restaurant: serializeRestaurant(restaurant),
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message });
+    }
+    console.error('Error updating billing settings:', error);
+    return res.status(500).json({ error: 'Failed to update billing settings.' });
   }
 };

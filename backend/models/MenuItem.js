@@ -9,6 +9,15 @@ const ManagedImageSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const AvailabilityScheduleSchema = new mongoose.Schema(
+  {
+    enabled: { type: Boolean, default: false },
+    startTime: { type: String, default: '' },
+    endTime: { type: String, default: '' },
+  },
+  { _id: false }
+);
+
 const MenuItemSchema = new mongoose.Schema(
   {
     restaurantId: { type: mongoose.Schema.Types.ObjectId, ref: 'Restaurant', required: true },
@@ -17,13 +26,14 @@ const MenuItemSchema = new mongoose.Schema(
     category: { type: String, enum: ['starter', 'main', 'dessert', 'drink'], required: true },
     price: { type: Number, required: true },
     originalPrice: { type: Number },
-    prepTime: { type: Number, required: true, default: 20, min: 1 }, // in minutes
-    preparationTimeMinutes: { type: Number, min: 1 }, // optional alias kept synced with prepTime
+    prepTime: { type: Number, required: true, default: 15, min: 1, max: 180 }, // Legacy default 15 mins (in minutes)
+    preparationTimeMinutes: { type: Number, default: 15, min: 1, max: 180 }, // Canonical restaurant prep duration (synced with prepTime)
     imageUrl: { type: String, default: '' },
     image: { type: ManagedImageSchema, default: () => ({}) },
     isVegetarian: { type: Boolean, default: true },
     quantity: { type: String, default: '1 Portion' },
     isAvailable: { type: Boolean, default: true },
+    availabilitySchedule: { type: AvailabilityScheduleSchema, default: () => ({}) },
   },
   { timestamps: true }
 );

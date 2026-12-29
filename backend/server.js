@@ -6,8 +6,9 @@ import path from 'path';
 import connectDB from './config/db.js';
 import { initWhatsApp } from './utils/whatsapp.js';
 import helmet from 'helmet';
-import { rateLimit } from 'express-rate-limit';
 import { validateStartupSecrets } from './utils/securityConfig.js';
+import { initRealtime } from './utils/realtime.js';
+import { resolveTrustProxy } from './utils/rateLimiters.js';
 
 dotenv.config();
 
@@ -50,6 +51,9 @@ process.on('uncaughtException', (err) => {
 
 const app = express();
 
+// Trust reverse-proxy headers (Render, Railway, Nginx, Vite proxy) so each client keeps its real IP
+app.set('trust proxy', resolveTrustProxy());
+
 app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' },
 }));
@@ -61,12 +65,18 @@ connectDB();
 app.use(express.json());
 app.use(cookieParser());
 
-// ── CORS: allow localhost in dev AND production domain via env var ──────────
+// ── CORS: allow localhost in dev AND production domain(s) via env var ───────
+const configuredOrigins = String(process.env.FRONTEND_URL || '')
+  .split(',')
+  .map((url) => url.trim().replace(/\/+$/, ''))
+  .filter(Boolean);
+
 const allowedOrigins = [
   'http://localhost:5173',
   'http://localhost:5174',
-  // Set FRONTEND_URL in your deployment env (e.g. https://zerowait.vercel.app)
-  ...(process.env.FRONTEND_URL ? [process.env.FRONTEND_URL] : []),
+  'http://127.0.0.1:5173',
+  'http://127.0.0.1:5174',
+  ...configuredOrigins,
 ];
 
 app.use(cors({
@@ -114,9 +124,10 @@ app.use('/api/create-order', paymentRoutes);
 // ── Health check (useful for deployment platforms) ──────────────────────────
 app.get('/health', (_req, res) => res.json({ status: 'ok', timestamp: new Date().toISOString() }));
 
-// ── Start Server ────────────────────────────────────────────────────────────
+// ── Start HTTP + Socket.IO Server ───────────────────────────────────────────
 const PORT = process.env.PORT || 5000;
-app.listen(PORT, () => {
+const { httpServer } = initRealtime(app, allowedOrigins);
+httpServer.listen(PORT, () => {
   console.log(`\n✅ Server started on port ${PORT}`);
   // Initialise WhatsApp Web (non-blocking — server continues even if it fails)
   try {
