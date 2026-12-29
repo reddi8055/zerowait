@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'react';
-import { ShoppingCart, Plus, Minus, Utensils, AlertCircle } from 'lucide-react';
+import { ShoppingCart, Plus, Minus, Utensils, AlertCircle, Clock } from 'lucide-react';
 import { useBooking } from '@/context/BookingContext';
 import { CATEGORY_LABELS } from '@/data/mockMenu';
 import { API } from '@/lib/api';
+import { evaluateMenuItemAvailability } from '@/lib/menuAvailability';
 import {
   getDefaultFoodImage,
   getMenuItemImageUrl,
@@ -20,7 +21,7 @@ function VegDot({ isVeg }) {
 
 export default function MenuStep({ onNext, onBack }) {
   const {
-    restaurant,
+    restaurant, bookingTime,
     cart, addToCart, removeFromCart,
     menuItems, setMenuItems,
     cartItemCount, cartSubtotal,
@@ -30,8 +31,10 @@ export default function MenuStep({ onNext, onBack }) {
   const [loading, setLoading] = useState(() => Boolean(restaurant?._id));
   const [menuError, setMenuError] = useState('');
 
-  // Enforce at least 1 item only when the restaurant actually has menu items
-  const REQUIRE_CART = menuItems.length > 0;
+  const refDate = bookingTime ? new Date(bookingTime) : new Date();
+  const orderableCount = menuItems.filter((item) => evaluateMenuItemAvailability(item, refDate).isOrderable).length;
+  // Enforce at least 1 item only when the restaurant actually has orderable items
+  const REQUIRE_CART = orderableCount > 0;
 
   useEffect(() => {
     if (!restaurant?._id) return;
@@ -39,7 +42,8 @@ export default function MenuStep({ onNext, onBack }) {
 
     (async () => {
       try {
-        const res = await fetch(`${API}/api/menu/${restaurant._id}`, { credentials: 'include' });
+        const qs = bookingTime ? `?bookingTime=${encodeURIComponent(new Date(bookingTime).toISOString())}` : '';
+        const res = await fetch(`${API}/api/menu/${restaurant._id}${qs}`, { credentials: 'include' });
         const data = await res.json();
         if (!active) return;
 
@@ -68,7 +72,7 @@ export default function MenuStep({ onNext, onBack }) {
     })();
 
     return () => { active = false; };
-  }, [restaurant?._id, setMenuItems]);
+  }, [restaurant?._id, bookingTime, setMenuItems]);
 
   const categorized = CATEGORIES.reduce((acc, cat) => {
     acc[cat] = menuItems.filter(i => i.category === cat);
@@ -157,10 +161,16 @@ export default function MenuStep({ onNext, onBack }) {
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {(categorized[activeCategory] || []).map(item => {
             const qty = cart[item._id] || 0;
+            const avail = evaluateMenuItemAvailability(item, refDate);
             const itemImg = getMenuItemImageUrl(item);
             const fallbackImg = getDefaultFoodImage(item.category);
             return (
-              <div key={item._id} className="glass-card rounded-2xl overflow-hidden border border-white/60 hover:shadow-md transition-shadow">
+              <div
+                key={item._id}
+                className={`glass-card rounded-2xl overflow-hidden border border-white/60 transition-shadow ${
+                  avail.isOrderable ? 'hover:shadow-md' : 'opacity-80'
+                }`}
+              >
                 {/* Image */}
                 <div className="relative h-36 overflow-hidden bg-gray-100">
                   <img
@@ -171,10 +181,19 @@ export default function MenuStep({ onNext, onBack }) {
                         e.currentTarget.src = fallbackImg;
                       }
                     }}
-                    className="w-full h-full object-cover"
+                    className={`w-full h-full object-cover ${avail.isOrderable ? '' : 'grayscale opacity-65'}`}
                     referrerPolicy="no-referrer"
                   />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/30 to-transparent" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/35 to-transparent" />
+                  {!avail.isOrderable ? (
+                    <span className="absolute top-2.5 left-2.5 bg-red-600 text-white text-[10px] font-bold px-2.5 py-1 rounded-full shadow">
+                      {avail.reasonCode === 'sold_out' ? 'Sold Out' : avail.label}
+                    </span>
+                  ) : avail.windowLabel ? (
+                    <span className="absolute top-2.5 left-2.5 bg-white/95 text-slate-800 border border-slate-200 text-[10px] font-bold px-2.5 py-1 rounded-full shadow inline-flex items-center gap-1">
+                      <Clock size={10} /> {avail.windowLabel}
+                    </span>
+                  ) : null}
                 </div>
                 {/* Info */}
                 <div className="p-4">
@@ -188,10 +207,14 @@ export default function MenuStep({ onNext, onBack }) {
                   {item.description && (
                     <p className="text-xs text-gray-500 line-clamp-2 mb-2">{item.description}</p>
                   )}
-                  <p className="text-xs text-gray-400 mb-3">{item.quantity} · {item.prepTime} mins</p>
+                  <p className="text-xs text-gray-400 mb-3">{item.quantity || '1 Portion'}</p>
 
                   {/* Add / stepper */}
-                  {qty === 0 ? (
+                  {!avail.isOrderable ? (
+                    <div className="w-full py-2 px-3 bg-gray-100 text-gray-500 border border-gray-200 rounded-xl font-bold text-xs text-center">
+                      {avail.reasonCode === 'sold_out' ? 'Currently Sold Out' : avail.label}
+                    </div>
+                  ) : qty === 0 ? (
                     <button
                       onClick={() => addToCart(item._id)}
                       className="w-full py-2 bg-primary text-white rounded-xl font-bold text-sm hover:bg-primary/90 transition-all hover:scale-[1.02]"

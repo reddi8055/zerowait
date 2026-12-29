@@ -1,15 +1,10 @@
-import { useState, useRef } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import { Link } from 'react-router-dom';
-import { ShoppingCart, Users, Calendar, CreditCard, AlertCircle, Info, UserCheck } from 'lucide-react';
+import { ShoppingCart, Users, Calendar, CreditCard, AlertCircle, Info, UserCheck, Heart } from 'lucide-react';
 import { useBooking } from '@/context/BookingContext';
 import { API } from '@/lib/api';
 import { normalizeAndValidatePhone, maskPhone } from '@/lib/phone';
-
-// ── CONFIG (Display preview; authoritative amounts are calculated on the server) ──
-const ADVANCE_PCT = 0.30; // 30%
-const GST_RATE    = 0.05; // 5%
-
-const roundCurrency = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+import { computeBillingPreview, roundCurrency } from '@/lib/billing';
 
 /**
  * Loads the Razorpay checkout script once.
@@ -36,17 +31,51 @@ async function safeParseJson(res) {
 
 export default function PaymentStep({ onBack, onSuccess }) {
   const {
-    restaurant, guests, bookingTime, cart, menuItems, cartSubtotal, clearCart,
+    restaurant, guests, bookingTime,
+    cart, menuItems, cartSubtotal, clearCart,
     specialInstructions,
+    tipAmount, setTipAmount,
     authUser, bookingFor, guestInfo,
     customerName, customerPhone, customerEmail,
   } = useBooking();
 
-  const subtotal   = roundCurrency(cartSubtotal);
-  const gst        = roundCurrency(subtotal * GST_RATE);
-  const total      = roundCurrency(subtotal + gst);
-  const advancePay = roundCurrency(total * ADVANCE_PCT);
-  const balanceDue = roundCurrency(total - advancePay);
+  const localPreview = computeBillingPreview(cartSubtotal, restaurant?.billingSettings, tipAmount);
+  const [serverPreview, setServerPreview] = useState(null);
+  const [customTipInput, setCustomTipInput] = useState(tipAmount > 0 ? String(tipAmount) : '');
+
+  useEffect(() => {
+    if (!restaurant?._id || !authUser) return undefined;
+    let active = true;
+    const payloadItems = Object.entries(cart).map(([id, qty]) => ({ menuItemId: id, quantity: qty }));
+    fetch(`${API}/api/bookings/billing-preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        restaurantId: restaurant._id,
+        items: payloadItems,
+        bookingTime: bookingTime || new Date().toISOString(),
+        tipAmount: localPreview.tippingEnabled ? roundCurrency(tipAmount) : 0,
+      }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (active && d) setServerPreview(d);
+      })
+      .catch(() => {});
+    return () => { active = false; };
+  }, [restaurant?._id, authUser, cart, bookingTime, tipAmount, localPreview.tippingEnabled]);
+
+  const subtotal = roundCurrency(serverPreview?.subtotal ?? localPreview.subtotal);
+  const gst = roundCurrency(serverPreview?.taxAmount ?? localPreview.taxAmount);
+  const serviceCharge = roundCurrency(serverPreview?.serviceChargeAmount ?? localPreview.serviceChargeAmount);
+  const additionalCharges = Array.isArray(serverPreview?.billingSnapshot?.additionalCharges)
+    ? serverPreview.billingSnapshot.additionalCharges
+    : localPreview.additionalCharges;
+  const activeTip = roundCurrency(serverPreview?.tipAmount ?? localPreview.tipAmount);
+  const total = roundCurrency(serverPreview?.totalAmount ?? localPreview.totalAmount);
+  const advancePay = roundCurrency(serverPreview?.advanceAmount ?? localPreview.advanceAmount);
+  const balanceDue = roundCurrency(serverPreview?.remainingAmount ?? localPreview.remainingAmount);
 
   const [paying, setPaying] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -83,6 +112,7 @@ export default function PaymentStep({ onBack, onSuccess }) {
         bookingTime:         bookingTime || new Date().toISOString(),
         specialInstructions: String(specialInstructions || '').trim().slice(0, 250),
         items:               buildOrderItemsPayload(),
+        ...(localPreview.tippingEnabled ? { tipAmount: roundCurrency(tipAmount) } : { tipAmount: 0 }),
         razorpayPaymentId:   paymentData.razorpay_payment_id || '',
         razorpayOrderId:     paymentData.razorpay_order_id   || '',
         razorpaySignature:   paymentData.razorpay_signature  || '',
@@ -180,6 +210,8 @@ export default function PaymentStep({ onBack, onSuccess }) {
         body: JSON.stringify({
           restaurantId: restaurant._id,
           items: buildOrderItemsPayload(),
+          bookingTime: bookingTime || new Date().toISOString(),
+          tipAmount: localPreview.tippingEnabled ? roundCurrency(tipAmount) : 0,
         }),
       });
       const orderData = await safeParseJson(orderRes);
@@ -272,7 +304,7 @@ export default function PaymentStep({ onBack, onSuccess }) {
         </div>
 
         <div className="p-6 space-y-4">
-          {/* Guests + Time + Recipient */}
+          {/* Guests + Time + Tables + Recipient */}
           <div className="flex flex-wrap gap-4">
             <div className="flex items-center gap-2 text-sm text-gray-600">
               <Users size={15} className="text-primary" />
@@ -286,6 +318,16 @@ export default function PaymentStep({ onBack, onSuccess }) {
                 </span>
               </div>
             )}
+          </div>
+
+          <div className="bg-orange-50/70 border border-orange-200 rounded-xl px-3 py-2 text-xs text-orange-800 space-y-0.5">
+            <div>
+              <span className="font-bold">Table Assignment:</span>{' '}
+              Assigned by the restaurant during order confirmation
+            </div>
+            <p className="text-[11px] text-orange-700">
+              After submitting, the restaurant assigns your table(s) and accepts your request before food preparation starts.
+            </p>
           </div>
 
           <div className="bg-gray-50 border border-gray-200 rounded-xl p-3 text-xs space-y-1">
@@ -345,17 +387,106 @@ export default function PaymentStep({ onBack, onSuccess }) {
             </div>
           )}
 
+          {/* Optional Tip Selector (strictly when restaurant enables tipping; defaults to ₹0) */}
+          {localPreview.tippingEnabled && (
+            <div className="border-t border-dashed border-gray-200 pt-4 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-black text-gray-600 uppercase tracking-wider flex items-center gap-1.5">
+                  <Heart size={13} className="text-primary" /> Optional Tip (Not Taxed)
+                </p>
+                <span className="text-[11px] font-semibold text-gray-400">Optional</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => { setTipAmount(0); setCustomTipInput(''); }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors ${
+                    Number(tipAmount || 0) === 0
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-gray-600 border-gray-200 hover:border-gray-300'
+                  }`}
+                >
+                  No Tip (₹0)
+                </button>
+                {localPreview.suggestedTipPercentages.map((pct) => {
+                  const pctRupees = roundCurrency(subtotal * (pct / 100));
+                  const isPicked = Number(tipAmount) === pctRupees && pctRupees > 0;
+                  return (
+                    <button
+                      key={pct}
+                      type="button"
+                      disabled={subtotal <= 0}
+                      onClick={() => { setTipAmount(pctRupees); setCustomTipInput(String(pctRupees)); }}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors disabled:opacity-40 ${
+                        isPicked
+                          ? 'bg-primary text-white border-primary'
+                          : 'bg-white text-gray-700 border-gray-200 hover:border-primary/50'
+                      }`}
+                    >
+                      {pct}% (₹{pctRupees.toFixed(0)})
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="flex items-center gap-2">
+                <label htmlFor="wizardCustomTip" className="text-[11px] font-semibold text-gray-500 whitespace-nowrap">
+                  Custom Tip (₹):
+                </label>
+                <input
+                  id="wizardCustomTip"
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={customTipInput}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setCustomTipInput(raw);
+                    const n = Number(raw);
+                    if (raw === '') setTipAmount(0);
+                    else if (Number.isFinite(n) && n >= 0) setTipAmount(roundCurrency(n));
+                  }}
+                  placeholder="0"
+                  className="w-28 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-semibold"
+                />
+              </div>
+            </div>
+          )}
+
           {/* Price breakdown */}
           <div className="border-t border-dashed border-gray-200 pt-4 space-y-2">
             <div className="flex justify-between text-sm text-gray-600">
-              <span>Subtotal</span>
+              <span>Food Subtotal</span>
               <span>&#8377;{subtotal.toFixed(2)}</span>
             </div>
-            <div className="flex justify-between text-sm text-gray-600">
-              <span>GST (5%)</span>
-              <span>&#8377;{gst.toFixed(2)}</span>
-            </div>
-            <div className="flex justify-between font-black text-base">
+            {gst > 0 && (
+              <div className="flex justify-between text-sm text-gray-600">
+                <span>GST ({localPreview.gstPercentage}%)</span>
+                <span>&#8377;{gst.toFixed(2)}</span>
+              </div>
+            )}
+            {serviceCharge > 0 && (
+              <div className="flex justify-between text-sm text-gray-600">
+                <span>
+                  Service Charge ({localPreview.serviceChargeType === 'percentage'
+                    ? `${localPreview.serviceChargeValue}%`
+                    : `₹${localPreview.serviceChargeValue}`})
+                </span>
+                <span>&#8377;{serviceCharge.toFixed(2)}</span>
+              </div>
+            )}
+            {additionalCharges.map((ch, idx) => (
+              <div key={idx} className="flex justify-between text-sm text-gray-600">
+                <span>{ch.name}</span>
+                <span>&#8377;{Number(ch.amount || 0).toFixed(2)}</span>
+              </div>
+            ))}
+            {activeTip > 0 && (
+              <div className="flex justify-between text-sm text-emerald-700 font-semibold">
+                <span>Optional Tip (separate from taxes)</span>
+                <span>&#8377;{activeTip.toFixed(2)}</span>
+              </div>
+            )}
+            <div className="flex justify-between font-black text-base pt-1 border-t border-gray-200">
               <span>Total</span>
               <span className="text-primary">&#8377;{total.toFixed(2)}</span>
             </div>
@@ -365,15 +496,23 @@ export default function PaymentStep({ onBack, onSuccess }) {
           <div className="bg-orange-50 border border-orange-200 rounded-2xl p-4 space-y-2">
             <div className="flex justify-between items-center">
               <div>
-                <p className="text-xs font-black text-orange-800 uppercase tracking-wide">Pay Now (30% advance)</p>
-                <p className="text-xs text-orange-600 mt-0.5">Required to confirm your booking</p>
+                <p className="text-xs font-black text-orange-800 uppercase tracking-wide">
+                  Pay Now ({localPreview.advanceLabel})
+                </p>
+                <p className="text-xs text-orange-600 mt-0.5">
+                  {advancePay <= 0
+                    ? 'No advance deposit needed for this restaurant'
+                    : 'Required by restaurant policy to submit reservation'}
+                </p>
               </div>
               <span className="text-orange-700 font-black text-xl">&#8377;{advancePay.toFixed(2)}</span>
             </div>
             <div className="border-t border-orange-200 pt-2 flex justify-between items-center">
               <div>
                 <p className="text-xs font-bold text-gray-500 uppercase tracking-wide">Pay at Restaurant</p>
-                <p className="text-xs text-gray-400 mt-0.5">Balance due on arrival</p>
+                <p className="text-xs text-gray-400 mt-0.5">
+                  {balanceDue <= 0 ? 'Fully covered by advance payment' : 'Remaining balance due later'}
+                </p>
               </div>
               <span className="text-gray-600 font-bold">&#8377;{balanceDue.toFixed(2)}</span>
             </div>

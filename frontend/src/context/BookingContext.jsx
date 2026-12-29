@@ -6,9 +6,12 @@ export function BookingProvider({ children }) {
   const [restaurant, setRestaurant]     = useState(null);
   const [guests, setGuests]             = useState(0);
   const [bookingTime, setBookingTime]   = useState('');
+  const [availableTables, setAvailableTables] = useState([]);
+  const [selectedTableIds, setSelectedTableIds] = useState([]);
   const [cart, setCart]                 = useState({});
   const [menuItems, setMenuItems]       = useState([]);
   const [specialInstructions, setSpecialInstructions] = useState('');
+  const [tipAmount, setTipAmount]       = useState(0);
 
   // Logged-in account profile (used for Self bookings)
   const [authUser, setAuthUser]         = useState(null);
@@ -36,6 +39,8 @@ export function BookingProvider({ children }) {
   const clearCart = () => {
     setCart({});
     setSpecialInstructions('');
+    setSelectedTableIds([]);
+    setTipAmount(0);
   };
 
   const cartItemCount = Object.values(cart).reduce((s, q) => s + q, 0);
@@ -49,9 +54,12 @@ export function BookingProvider({ children }) {
       restaurant, setRestaurant,
       guests, setGuests,
       bookingTime, setBookingTime,
+      availableTables, setAvailableTables,
+      selectedTableIds, setSelectedTableIds,
       cart, addToCart, removeFromCart, clearCart,
       menuItems, setMenuItems,
       specialInstructions, setSpecialInstructions,
+      tipAmount, setTipAmount,
       cartItemCount, cartSubtotal,
       authUser, setAuthUser,
       authChecked, setAuthChecked,

@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Calendar, Users, UserCheck, UserPlus, Mail, Phone, User, CheckCircle, AlertCircle, Edit3 } from 'lucide-react';
+import { Calendar, Users, UserCheck, UserPlus, Mail, Phone, User, CheckCircle, AlertCircle, Edit3, Utensils } from 'lucide-react';
 import { useBooking } from '@/context/BookingContext';
 import { API } from '@/lib/api';
 import { COUNTRY_CODES, normalizeAndValidatePhone } from '@/lib/phone';
@@ -13,6 +13,8 @@ export default function GuestStep({ onNext }) {
     restaurant,
     guests, setGuests,
     bookingTime, setBookingTime,
+    availableTables, setAvailableTables,
+    setSelectedTableIds,
     authUser, setAuthUser, authChecked,
     bookingFor, setBookingFor,
     guestInfo, setGuestInfo,
@@ -20,11 +22,46 @@ export default function GuestStep({ onNext }) {
   } = useBooking();
 
   const [error, setError] = useState('');
+  const fetchKey = `${restaurant?._id || ''}|${bookingTime || ''}`;
+  const [tablesState, setTablesState] = useState({ key: '', error: '' });
+  const tablesLoading = Boolean(restaurant?._id) && tablesState.key !== fetchKey;
+  const tablesError = tablesState.key === fetchKey ? tablesState.error : '';
   const [selfPhoneCountry, setSelfPhoneCountry] = useState('+91');
   const [selfPhoneInput, setSelfPhoneInput] = useState('');
   const [editingSelfPhone, setEditingSelfPhone] = useState(false);
   const [savingPhone, setSavingPhone] = useState(false);
   const [phoneMsg, setPhoneMsg] = useState({ type: '', text: '' });
+
+  useEffect(() => {
+    if (!restaurant?._id) return;
+    let active = true;
+    const qs = bookingTime
+      ? `?bookingTime=${encodeURIComponent(new Date(bookingTime).toISOString())}`
+      : '';
+    fetch(`${API}/api/restaurants/${restaurant._id}${qs}`, { credentials: 'include' })
+      .then((r) => r.json().then((d) => ({ ok: r.ok, d })))
+      .then(({ ok, d }) => {
+        if (!active) return;
+        if (!ok) {
+          setTablesState({ key: fetchKey, error: d?.error || 'Could not load tables for this restaurant.' });
+          setAvailableTables([]);
+          return;
+        }
+        const list = Array.isArray(d?.tables) ? d.tables : [];
+        setAvailableTables(list);
+        setSelectedTableIds([]);
+        setTablesState({ key: fetchKey, error: '' });
+      })
+      .catch(() => {
+        if (active) setTablesState({ key: fetchKey, error: 'Network error while checking table availability.' });
+      });
+    return () => { active = false; };
+  }, [restaurant?._id, bookingTime, fetchKey, setAvailableTables, setSelectedTableIds]);
+
+  const freeTables = availableTables.filter((t) => t.isAvailable);
+  const freeSlotSeats = freeTables.reduce((sum, t) => sum + Number(t.seats || 0), 0);
+  const hasSlotCapacity = !tablesLoading && availableTables.length > 0 && freeSlotSeats >= guests;
+  const hasValidSelection = guests >= 1 && (tablesLoading || hasSlotCapacity);
 
   const saveSelfPhoneToProfile = async () => {
     setPhoneMsg({ type: '', text: '' });
@@ -65,6 +102,14 @@ export default function GuestStep({ onNext }) {
     setError('');
     if (!guests || guests < 1) {
       setError('Please select the number of guests.');
+      return;
+    }
+    if (!tablesLoading && availableTables.length === 0) {
+      setError('No tables are available at this restaurant.');
+      return;
+    }
+    if (!tablesLoading && freeSlotSeats < guests) {
+      setError(`Only ${freeSlotSeats} seat(s) remain open for your selected time. Please adjust guests or time.`);
       return;
     }
 
@@ -178,6 +223,43 @@ export default function GuestStep({ onNext }) {
               className="w-full px-4 py-3 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-primary bg-white"
             />
             <p className="text-xs text-gray-400 mt-1">Peak hours (7&ndash;9 PM) may have a wait time.</p>
+          </div>
+
+          {/* Seating Availability (Restaurant assigns table(s) during pending approval) */}
+          <div className="border-t border-gray-100 pt-5 space-y-3">
+            <div>
+              <h3 className="text-xs font-black text-gray-500 uppercase tracking-widest flex items-center gap-1.5">
+                <Utensils size={14} /> Table Assignment
+              </h3>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Tables are assigned directly by the restaurant while reviewing your pending order.
+              </p>
+            </div>
+
+            {tablesError && (
+              <p className="text-xs font-semibold text-red-600 bg-red-50 border border-red-200 p-2.5 rounded-xl">
+                {tablesError}
+              </p>
+            )}
+
+            {tablesLoading ? (
+              <div className="h-12 rounded-xl bg-gray-100 animate-pulse" />
+            ) : availableTables.length === 0 ? (
+              <p className="text-xs text-red-600 font-semibold bg-red-50 border border-red-200 p-3 rounded-xl">
+                No tables are currently configured for booking at this restaurant.
+              </p>
+            ) : freeSlotSeats < guests ? (
+              <p className="text-xs font-bold text-red-600 bg-red-50 border border-red-200 px-3 py-2.5 rounded-xl">
+                Only {freeSlotSeats} free seat{freeSlotSeats === 1 ? '' : 's'} available for this date &amp; time. Please pick another time or reduce guests.
+              </p>
+            ) : (
+              <div className="rounded-xl p-3 text-xs border bg-emerald-50 border-emerald-200 text-emerald-800 font-semibold flex items-center gap-2">
+                <CheckCircle size={15} className="text-emerald-600 shrink-0" />
+                <span>
+                  Seating available for {guests} guest{guests === 1 ? '' : 's'} ({freeSlotSeats} seats open). The restaurant will assign your table(s) when accepting your order.
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Who are you booking for? */}
@@ -398,7 +480,7 @@ export default function GuestStep({ onNext }) {
       <button
         type="button"
         onClick={handleContinue}
-        disabled={!guests || savingPhone}
+        disabled={!hasValidSelection || savingPhone}
         className="w-full bg-primary text-white py-4 rounded-xl font-black text-base hover:bg-primary/90 disabled:opacity-40 disabled:cursor-not-allowed transition-all hover:scale-[1.02] shadow-md shadow-orange-200/50"
       >
         Continue &rarr;
