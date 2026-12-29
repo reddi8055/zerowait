@@ -1,22 +1,14 @@
 import express from 'express';
 import { protect, authorize } from '../middleware/authMiddleware.js';
 import { getWhatsAppStatus, getQrDataUrl, sendWhatsAppConfirmation, restartWhatsApp } from '../utils/whatsapp.js';
-import { rateLimit } from 'express-rate-limit';
+import { createWhatsappLimiter } from '../utils/rateLimiters.js';
 import mongoose from 'mongoose';
 import Restaurant from '../models/Restaurant.js';
 import Booking from '../models/Booking.js';
 
 const router = express.Router();
 
-const whatsappLimiter = rateLimit({
-  windowMs: 10 * 60 * 1000,
-  limit: 20,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  message: { error: 'Too many WhatsApp operations. Please try again later.' },
-});
-
-router.use(whatsappLimiter);
+const whatsappLimiter = createWhatsappLimiter();
 
 const requireGlobalSessionManager = (req, res, next) => {
   const configuredManagerId = String(process.env.WHATSAPP_MANAGER_USER_ID || '').trim();
@@ -32,20 +24,20 @@ const requireGlobalSessionManager = (req, res, next) => {
 };
 
 // GET /api/whatsapp/status — Get WhatsApp connection status + QR
-router.get('/status', protect, requireGlobalSessionManager, (req, res) => {
+router.get('/status', protect, whatsappLimiter, requireGlobalSessionManager, (req, res) => {
   const status = getWhatsAppStatus();
   const qrDataUrl = getQrDataUrl();
   res.json({ status, qrDataUrl });
 });
 
 // POST /api/whatsapp/restart — Re-initialize WhatsApp client to generate a fresh QR
-router.post('/restart', protect, requireGlobalSessionManager, async (req, res) => {
+router.post('/restart', protect, whatsappLimiter, requireGlobalSessionManager, async (req, res) => {
   await restartWhatsApp();
   res.json({ status: getWhatsAppStatus(), qrDataUrl: getQrDataUrl() });
 });
 
 // POST /api/whatsapp/send-message — Quick reply to a customer
-router.post('/send-message', protect, authorize('restaurant'), async (req, res) => {
+router.post('/send-message', protect, whatsappLimiter, authorize('restaurant'), async (req, res) => {
   const { bookingId, message, sendViaEmail, sendViaWhatsApp = true, restaurantName } = req.body;
 
   if (!message) {
